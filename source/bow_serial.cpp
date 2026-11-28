@@ -2,47 +2,45 @@
  * @file bow_serial.cpp
  * @brief Versión SERIAL independiente de la Bolsa de Palabras.
  *
- * Uso:  ./bow_serial <num_libros> <archivo_urls.txt> [-o salida.csv] [--sin-stopwords]
+ * Uso:  ./bow_serial <num_libros|todos> [lista.txt] [opciones]
+ *       (ver --ayuda / print_usage en corpus.hpp; mismas opciones que bow_mpi)
  *
- * Descarga (uno por uno) los primeros k libros del archivo de URLs, cuenta sus
- * palabras y escribe la matriz k x V en CSV. Toda la lógica vive en bow_core.hpp.
- * (La versión MPI, bow_mpi.cpp, ya incluye internamente esta misma versión
- * serial como línea base para imprimir el speed-up.)
+ * Descarga (o lee de carpeta local) los libros, cuenta palabras, arma la matriz
+ * y escribe el CSV, midiendo cada etapa. Toda la lógica vive en los .hpp.
+ * (bow_mpi ya incluye esta misma versión serial internamente como línea base
+ * para imprimir el speed-up automáticamente.)
  */
 #include <cstdio>
 
-#include "bow_core.hpp"
+#include "serial_pipeline.hpp"
 
 int main(int argc, char** argv) {
-    bow::Config cfg;
+    bow::Job    job;
     std::string err;
-    if (!bow::parse_args(argc, argv, cfg, err)) {
+    if (!bow::parse_args(argc, argv, job.opt, err)) {
         std::fprintf(stderr, "Error: %s\n", err.c_str());
         bow::print_usage(argv[0]);
         return 2;
     }
-    std::vector<std::string> urls;
-    if (!bow::read_url_list(cfg.urls_path, cfg.num_books, urls, err)) {
+    if (!bow::resolve_inputs(job, err)) {
         std::fprintf(stderr, "Error: %s\n", err.c_str());
         return 2;
     }
 
-    bow::CurlRuntime curl_runtime;
-    bow::Matrix      m;
-    bow::Timing      t;
-    if (!bow::run_serial(urls, cfg.remove_stopwords, m, t, err)) {
+    bow::CurlRuntime       curl_runtime;
+    bow::SerialResult      r;
+    const std::string      work_dir = (bow::fs::path(job.opt.tmp_dir) / "serial").string();
+    if (!bow::run_serial_pipeline(job, work_dir, job.opt.out_path, r, err)) {
         std::fprintf(stderr, "Error: %s\n", err.c_str());
         return 3;
     }
-    if (!bow::write_csv(m, cfg.out_path, err) || !bow::write_book_index(urls, cfg.out_path, err)) {
-        std::fprintf(stderr, "Error: %s\n", err.c_str());
-        return 4;
-    }
-    std::printf("Versión SERIAL\n");
-    std::printf("  Libros: %d | Vocabulario: %zu | Matriz: %zu x %zu\n", cfg.num_books, m.vocab.size(),
-                m.rows, m.vocab.size());
-    std::printf("  Tiempo total: %.3f s (descarga %.3f, conteo %.3f, matriz %.3f)\n", t.total, t.download,
-                t.count, t.assemble);
-    std::printf("  CSV: %s\n", cfg.out_path.c_str());
+    std::printf("==================== BOLSA DE PALABRAS (SERIAL) ====================\n");
+    std::printf("Fuente                : %s\n", job.origin.c_str());
+    std::printf("Libros (k)            : %d\n", job.opt.k);
+    std::printf("Matriz                : %zu filas x %zu columnas (vocabulario)\n", r.matrix.rows, r.matrix.vocab.size());
+    std::printf("CSV                   : %s\n", job.opt.out_path.c_str());
+    std::printf("TIEMPO SERIAL total   : %.4f s\n", r.t_total);
+    std::printf("   descarga %.4f | conteo %.4f | matriz %.4f | CSV %.4f\n", r.t_download, r.t_count,
+                r.t_matrix, r.t_csv);
     return 0;
 }

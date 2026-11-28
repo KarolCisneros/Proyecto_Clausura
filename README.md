@@ -1,8 +1,14 @@
 # Proyecto Clausura — Bolsa de Palabras con MPI (C++)
 
-Cómputo Paralelo y en la Nube · Versión **serial** y versión **paralela (MPI)** del modelo de
-Bolsa de Palabras sobre libros descargados dinámicamente de Project Gutenberg. Funciona para
-**k libros** y **q procesos**, imprime el **speed-up** y escribe la matriz en **CSV**.
+Cómputo Paralelo y en la Nube. Versión **serial** y versión **paralela (MPI)** que construyen la matriz
+de Bolsa de Palabras (BoW) de **k libros** con **q procesos**, la guardan en **CSV** e imprimen el **speed-up**.
+Los libros pueden venir de una **lista de URLs** (Project Gutenberg) o, si no hay URLs, de una **carpeta local**
+con archivos `.txt`.
+
+> **Idea central:** cada libro se corta en *chunks* (trozos de bytes) parejos y los chunks se reparten entre
+> los q procesos con un reparto determinista que balancea la carga. Así **todos los procesos trabajan**
+> aunque haya pocos libros (k < q) o libros de tamaños muy distintos. Cada proceso cuenta sus palabras,
+> y el proceso 0 junta los conteos parciales y escribe el CSV.
 
 ---
 
@@ -11,196 +17,246 @@ Bolsa de Palabras sobre libros descargados dinámicamente de Project Gutenberg. 
 ```
 proyecto/
 ├── source/
-│   ├── bow_core.hpp     # núcleo común: descarga, tokenizador, matriz, CSV, versión SERIAL
-│   ├── bow_mpi.cpp      # versión PARALELA (MPI) + línea base serial + speed-up
-│   └── bow_serial.cpp   # versión SERIAL como programa independiente
+│   ├── tokenizer.hpp         # tokenización/conteo por RANGO de bytes (con bordes de palabra exactos)
+│   ├── corpus.hpp            # argumentos, fuente de libros (URLs/carpeta), descarga, plan de chunks, reparto LPT
+│   ├── matrix_io.hpp         # matriz libros×vocabulario, escritura del CSV, serialización para MPI
+│   ├── serial_pipeline.hpp   # pipeline serial completo (línea base del speed-up)
+│   ├── bow_serial.cpp        # programa SERIAL independiente
+│   ├── bow_mpi.cpp           # programa PARALELO (MPI) + serial interno + speed-up
+│   └── bow_prep.cpp          # preprocesamiento: descarga una lista a una carpeta y limpia Gutenberg
 ├── data/
-│   └── urls_gutenberg.txt   # listado de URLs (ejemplo con los 6 libros del notebook)
-├── Makefile             # make  -> build/bow_mpi y build/bow_serial
-├── run.sh               # ./run.sh <procesos> <libros> <urls.txt>
+│   ├── urls.txt              # lista de ejemplo (6 libros de Gutenberg)
+│   └── libros/               # carpeta local por defecto para archivos .txt
+├── tests/                    # run_tests.sh, gen_corpus.awk, ref_check.py (make test)
+├── Makefile                  # make | make test | make clean
+├── run.sh                    # ./run.sh <procesos> <k|todos> [lista.txt] [opciones]
 └── README.md
 ```
 
 ## 2. Requisitos y compilación
 
-* Compilador C++17 y una implementación de MPI (OpenMPI o MPICH): `mpicxx`, `mpirun`.
-* `libcurl` con cabeceras (descarga HTTPS):
+* C++17 y MPI (OpenMPI o MPICH): `mpicxx`, `mpirun`. **libcurl** con cabeceras para descargar por HTTPS.
   `sudo apt install build-essential openmpi-bin libopenmpi-dev libcurl4-openssl-dev`
+* Linux/macOS/WSL (usa `pread`).
 
 ```bash
-make            # genera build/bow_mpi y build/bow_serial
+make          # build/bow_mpi, build/bow_serial, build/bow_prep   (flags: -O3 -std=c++17)
+make test     # verifica serial == paralelo en 11 escenarios y muestra tiempos/speed-up
 ```
 
-## 3. Ejecución
-
-Entradas (según la especificación): **número de procesos**, **número de libros** y
-**listado de URLs en un .txt**.
+## 3. Uso
 
 ```bash
-./run.sh <procesos> <num_libros> <archivo_urls.txt>
-./run.sh 6 6 data/urls_gutenberg.txt              # 6 procesos, 6 libros
+./run.sh <procesos> <num_libros|todos> [lista.txt] [opciones]
 
-# equivalente, sin el script:
-mpirun -np 6 build/bow_mpi 6 data/urls_gutenberg.txt
+# 1) Desde la lista de URLs, 6 libros, 4 procesos
+./run.sh 4 6 data/urls.txt
 
-# opciones (opcionales):
-#   -o ruta.csv        archivo de salida (por defecto output/bolsa_de_palabras.csv)
-#   --sin-stopwords    elimina palabras vacías del inglés (the, of, and, ...)
+# 2) Desde una carpeta local con .txt (todos los que haya)
+./run.sh 4 todos --carpeta data/libros
 
-# sólo la versión serial:
-build/bow_serial 6 data/urls_gutenberg.txt
+# 3) Sin indicar nada: usa data/urls.txt si existe; si no, los .txt de data/libros/
+./run.sh 4 todos
+
+# Equivalente sin el script
+mpirun -np 4 build/bow_mpi 6 data/urls.txt
+
+# Sólo la versión serial
+build/bow_serial 6 data/urls.txt
 ```
 
-> **Sobre "número de procesos":** en MPI ese número lo fija el lanzador (`mpirun -np q`);
-> el programa lo lee con `MPI_Comm_size`. `run.sh` simplemente lo recibe como primer argumento.
-> Si pides más procesos que núcleos, `run.sh` agrega `--oversubscribe` (OpenMPI).
+El número de procesos lo fija `mpirun -np q` (en MPI se decide al lanzar); `run.sh` lo recibe como primer
+argumento y agrega `--oversubscribe` (OpenMPI) si pides más procesos que núcleos.
 
-### Formato del listado de URLs (`data/*.txt`)
+| Opción | Efecto |
+|---|---|
+| `--carpeta DIR` | usa todos los `*.txt` de `DIR` (orden alfabético), ignora la lista |
+| `-o RUTA` | CSV de salida (defecto `output/bag_of_words.csv`) |
+| `--tmp DIR` | carpeta de descargas temporales (defecto `tmp_libros/`) |
+| `--reusar-descargas` | no vuelve a descargar archivos ya presentes en `--tmp` (y no los borra) |
+| `--sin-stopwords` | elimina palabras vacías del inglés (`the`, `of`, `and`, ...) |
+| `--solo-letras` | palabras sólo con letras `[a-z]` (por defecto letras **y dígitos**) |
+| `--chunk-kb N` | tamaño **mínimo** de chunk en KB (defecto 64) |
+| `--chunks-por-proc N` | chunks objetivo por proceso (defecto 4); más = reparto más fino |
 
-* **Una URL por línea**, texto plano. Sin comas, sin comillas, sin encabezado.
-* Líneas vacías y líneas que empiezan con `#` se ignoran. Se toleran saltos de línea de Windows.
-* Se usan **las primeras k** URLs; el orden del archivo es el orden de las filas de la matriz.
-  Si el archivo tiene menos de k URLs válidas, el programa termina con un error claro.
-* Puede haber URLs repetidas (cada una genera su propia fila).
-* Usa el **texto plano UTF‑8** de Gutenberg: `https://www.gutenberg.org/cache/epub/<ID>/pg<ID>.txt`
+### Formato de la lista de URLs
 
-```text
-# data/urls_gutenberg.txt
-https://www.gutenberg.org/cache/epub/46/pg46.txt       # A Christmas Carol
-https://www.gutenberg.org/cache/epub/98/pg98.txt       # A Tale of Two Cities
-https://www.gutenberg.org/cache/epub/1524/pg1524.txt   # Hamlet
-https://www.gutenberg.org/cache/epub/1513/pg1513.txt   # Romeo and Juliet
-https://www.gutenberg.org/cache/epub/730/pg730.txt     # Oliver Twist
-https://www.gutenberg.org/cache/epub/1515/pg1515.txt   # The Merchant of Venice
-```
+* **Una entrada por línea**, texto plano. Sin comas, comillas ni encabezado.
+* Entrada = URL `http(s)://...` **o** ruta de un `.txt` local (se pueden mezclar).
+* Se ignoran líneas vacías, líneas que empiezan con `#` y comentarios al final (`url   # nota`).
+* Se usan **las primeras k** entradas; el orden de la lista = el orden de las filas del CSV. Si hay menos de
+  k, el programa termina con un error claro. Puede haber entradas repetidas.
+* Para Gutenberg usa el texto plano: `https://www.gutenberg.org/cache/epub/<ID>/pg<ID>.txt`.
 
-(Para pruebas sin internet, una línea también puede ser una **ruta local** o `file:///ruta/libro.txt`.)
+### Cómo decide de dónde salen los libros
+
+1. `--carpeta DIR` → los `.txt` de esa carpeta.
+2. Si se da `lista.txt` → sus entradas (si está vacía, se usa la carpeta por defecto; si no se puede abrir, error).
+3. Si no se da nada → `data/urls.txt` si existe y tiene entradas; si no, los `.txt` de `data/libros/`.
+
+El reporte imprime qué fuente se usó.
 
 ### Salidas
 
-| Archivo | Contenido |
-|---|---|
-| `output/bolsa_de_palabras.csv` | Matriz de Bolsa de Palabras. **Fila 1** = vocabulario (columnas, orden alfabético); luego **una fila por libro**, en el orden de las URLs. Sin columna de índice (igual que `matriz_conteo` del notebook). |
-| `output/bolsa_de_palabras_libros.txt` | Auxiliar: qué URL corresponde a cada fila (0, 1, ...). |
-| Consola | Tiempos paralelo/serial, verificación, **speed-up** y eficiencia. |
-
-Se carga directo con `pd.read_csv("output/bolsa_de_palabras.csv")`.
+* **`output/bag_of_words.csv`**: línea 1 = vocabulario (orden alfabético); luego **una fila por libro** en el
+  orden de entrada, con la frecuencia de cada palabra (0 si no aparece). Se carga con `pd.read_csv(...)`.
+* **`output/bag_of_words_serial.csv`**: el CSV de la versión serial interna; se compara **byte a byte** con el paralelo.
+* **Consola (rank 0):** fuente, k, q, corpus y chunks, balance de carga, tiempos por fase, T_serial, T_paralelo,
+  **speed-up**, eficiencia y si se cumple la meta de 1.2×.
 
 ---
 
-## 4. Modelo de Bolsa de Palabras implementado
+## 4. Preprocesamiento de los libros
 
-Para cada libro: se pasa a **minúsculas**, se separa en **tokens = secuencias de letras/dígitos
-ASCII** y se **descartan tokens de 1 carácter**; se cuenta cuántas veces aparece cada token.
-El vocabulario es la **unión ordenada alfabéticamente** de todos los tokens; la celda
-`(i, j)` es el número de veces que la palabra `j` aparece en el libro `i`.
+**Tokenización** (`tokenizer.hpp`, idéntica en serial y paralelo): minúsculas → palabra = secuencia máxima de
+letras/dígitos ASCII → se descartan palabras de 1 carácter → cualquier otro byte (puntuación, comillas
+tipográficas, guiones largos, bytes UTF‑8) es separador. Equivale a `CountVectorizer` del notebook. `_` no
+forma parte de las palabras (en Gutenberg `_texto_` marca cursivas). Opcionalmente `--sin-stopwords` (lista de NLTK)
+y `--solo-letras`.
 
-Esto reproduce lo que hace `CountVectorizer(min_df=0.0, max_df=1.0)` del notebook
-(patrón `\b\w\w+\b`, minúsculas, columnas ordenadas), con dos diferencias deliberadas:
+**`bow_prep`** (descarga y limpieza previa, opcional):
 
-* `_` **no** forma parte de las palabras (en Gutenberg `_palabra_` marca cursivas; así se cuenta `palabra`).
-* Los bytes no ASCII (comillas tipográficas “ ” ’, guiones largos) actúan como separadores.
-
-Se conserva el encabezado/pie de licencia de Gutenberg (el notebook también lo conserva:
-sus textos inician con `project, gutenberg, ebook, ...`). `--sin-stopwords` es opcional.
-
-## 5. Diseño de la versión paralela (MPI)
-
-```
- Proceso 0: lee argumentos + URLs ──Bcast──▶ todos
- Cada proceso r:  libros r, r+q, r+2q, ...   (reparto cíclico)
-        descarga ─▶ tokeniza/cuenta ─▶ empaqueta (buffer binario)
- ─────────── Allreduce(error?) + Allreduce(tamaño total) ───────────
- Gather(tamaños) + Gatherv(bytes) ──▶ Proceso 0
- Proceso 0: desempaqueta ─▶ une vocabularios ─▶ matriz k × V ─▶ CSV
+```bash
+build/bow_prep data/urls.txt data/libros --limpiar
+./run.sh 4 todos --carpeta data/libros        # ya sin internet
 ```
 
-**Paso a paso (`source/bow_mpi.cpp`)**
+Descarga cada entrada a `data/libros/NNN_<nombre>.txt` (NNN = posición en la lista, así el orden alfabético = orden
+de la lista), omite lo ya descargado (`--forzar` para repetir) y con `--limpiar` elimina la cabecera y el pie de
+licencia de Gutenberg (conserva lo que hay entre `*** START OF` y `*** END OF`).
 
-1. **Entrada y difusión.** Sólo el proceso 0 valida argumentos y lee el `.txt`. Difunde con
-   `MPI_Bcast` (estado → metadatos → lista de URLs). Así **no se necesita sistema de archivos
-   compartido**, y si hay error de uso **todos** salen juntos (ningún proceso queda esperando).
-2. **Reparto cíclico.** Al proceso `r` le tocan los libros `i = r, r+q, r+2q, …`. Funciona para
-   cualquier `k` y `q` (incluido `q = 1` y `q > k`: los procesos sobrantes simplemente no tienen
-   libros y envían 0 bytes; se imprime un aviso).
-3. **Trabajo local.** Descarga (libcurl, con reintentos) → `count_words` (un solo recorrido del
-   texto, tabla de 256 entradas para minúsculas/separadores, `unordered_map`) → `pack_book`.
-   La **descarga** y el **conteo** se hacen en paralelo en los q procesos.
-4. **Acuerdo de errores (anti‑deadlock).** Antes de cualquier `Gather`, `MPI_Allreduce(MAX)` sobre
-   un indicador de fallo y `MPI_Allreduce(SUM)` sobre el tamaño total. Todos conocen el mismo
-   valor, así que **todos** abortan limpiamente (código 3) si una descarga falla o si los datos
-   excederían el límite de `int` de `MPI_Gatherv`. Ningún proceso sale de un colectivo por un error local.
-5. **Recolección.** `MPI_Gather` de los tamaños y `MPI_Gatherv` de los bytes (`MPI_BYTE`) hacia el
-   proceso 0. El volumen es pequeño (≈ 100–200 KB por libro: sólo palabras únicas + conteos, no el texto).
-6. **Ensamblado (proceso 0).** `unpack_books` (con validación de límites) y `build_matrix`:
-   unión de palabras (`unordered_set<string_view>`), orden alfabético, mapa palabra→columna y llenado de
-   la matriz. El resultado se confirma al resto con un `MPI_Bcast` de estado.
-7. **Línea base serial.** El proceso 0 corre `run_serial` (mismo código del núcleo) mientras los
-   demás esperan en `MPI_Ibarrier` + `usleep(1 ms)` (**no** `MPI_Barrier`, que hace *busy‑wait*
-   y le robaría CPU al proceso 0, falseando el tiempo serial).
-8. **Reporte.** Verifica `matriz_serial == matriz_paralela`, calcula
-   `speed-up = T_serial / T_paralelo` y eficiencia `speed-up / q`, y escribe el CSV.
+---
 
-**Otras decisiones para evitar errores de MPI**
+## 5. Arquitectura paralela
 
-* Cada proceso corre **todas** las llamadas colectivas en el mismo orden; las decisiones que cambian
-  el flujo se toman con valores comunes (Bcast/Allreduce).
-* `sendbuf.reserve(...)` garantiza que `data()` nunca sea `nullptr`; en procesos no raíz los
-  parámetros "sólo raíz" de `Gather/Gatherv` se pasan como `nullptr`.
-* Contadores y desplazamientos de `Gatherv` son `int`; se valida que el total no pase de `INT_MAX`.
-* Una excepción C++ en un proceso llama a `MPI_Abort` (si no, los demás quedarían bloqueados).
-* `MPI_Init`/`MPI_Finalize` en `main`; los objetos con destructores (libcurl, buffers) viven dentro de `run()`.
+```
+Rank 0: argumentos + fuente de libros ──Bcast──▶ todos
+[si hay URLs] libro i lo descarga el rank (i mod q) ─▶ carpeta temporal ─▶ Allreduce (barrera + errores)
+Rank 0: tamaños de los archivos ──Bcast──▶ todos
+Todos (sin comunicar): misma lista de chunks + mismo reparto LPT
+Cada rank: lee SÓLO sus chunks ─▶ cuenta palabras ─▶ unordered_map por libro
+Allreduce (¿hubo errores? ¿tamaño total?)
+Ranks ≠ 0: empaquetan conteos ──Gather + Gatherv──▶ Rank 0
+Rank 0: suma parciales ─▶ unión de vocabularios ─▶ matriz ─▶ CSV
+Rank 0: corre el SERIAL (los demás duermen) ─▶ compara CSV ─▶ speed-up
+```
 
-**Qué se mide.** `T_paralelo` va desde una barrera común hasta que el proceso 0 termina de armar la
-matriz (incluye descarga, conteo, comunicación y ensamblado). `T_serial` es lo mismo en un solo proceso.
-Escribir el CSV queda fuera de ambos. La paralela se ejecuta **antes** que la serial, de modo que las
-cachés de DNS/conexión favorecen (si acaso) a la serial: el speed-up reportado es conservador.
+### 5.1 Chunks
 
-**Complejidad.** Con `N` bytes de texto total y `q` procesos: conteo `O(N/q)` por proceso (en el mejor caso),
-descargas en paralelo, comunicación `O(P)` con `P` = palabras únicas totales, y ensamblado `O(P + V log V)`
-en el proceso 0. El balance es por libro: el tiempo lo marca el proceso con más libros (⌈k/q⌉); el
-máximo aprovechamiento se logra con `q = k`.
+Con `Total` = bytes de todos los libros y `P` = 4 chunks por proceso:
 
-## 6. Resultados de prueba
+```
+chunk = clamp( ceil(Total / (P·q)),  mínimo 64 KB,  máximo 32 MB )
+```
 
-Validación hecha en el entorno de desarrollo (OpenMPI 4.1.6, **1 solo núcleo**, 7 libros de ~340 KB
-servidos por HTTP local con 0.6 s de latencia simulada para emular la red):
+* ~4 chunks por proceso dan granularidad suficiente para balancear (aun si k < q o hay un libro gigante).
+* El mínimo evita fragmentar libros chicos; el máximo acota la memoria por lectura.
+* Cada libro de n bytes se corta en `ceil(n/chunk)` trozos **del mismo tamaño** (±1 byte), así no queda una "cola" diminuta.
+* Un libro vacío no genera tareas (su fila queda en ceros).
+
+### 5.2 Reparto LPT (mejora sobre `task_index mod q`)
+
+Los chunks se ordenan del más grande al más chico y cada uno se asigna al proceso con **menos bytes acumulados**
+(*longest processing time first*; empates por menor rango). Es **determinista**: todos los procesos calculan la
+misma tabla en local, **sin maestro y sin mensajes**, y la carga máxima queda a ≤ 4/3 del óptimo. Con el
+reparto cíclico simple, los chunks finales más chicos de cada libro desbalancean; LPT los usa para rellenar.
+El reporte muestra el **balance** (carga máxima / carga promedio; 1.000 es perfecto).
+
+### 5.3 Bordes de palabra exactos
+
+Un chunk `[s, e)` es **dueño de las palabras cuyo primer byte está en `[s, e)`**:
+
+* **Inicio:** si el byte `s-1` es de palabra, la palabra en curso empezó en el chunk anterior → se descarta hasta el primer separador.
+* **Fin:** una palabra que empieza antes de `e` se lee **completa** aunque termine después (se leen bytes extra hasta un separador).
+
+```
+... el  zorro  ve|loz  salta ...      chunk A = [.., |)   chunk B = [|, ..)
+                  ^ corte a mitad de "veloz"
+  A cuenta "veloz" completa (empezó en A) · B salta "loz" (empezó antes de B)  →  1 vez, nunca 0 ni 2
+```
+
+Como los chunks particionan el archivo, **cada palabra tiene exactamente un dueño**. Probado con chunks de ~1 KB
+(3 777 chunks): resultado idéntico al serial y a una implementación independiente en Python. La versión serial
+usa **la misma función** con el libro entero como un solo chunk.
+
+### 5.4 Comunicación
+
+Cada proceso (≠0) empaqueta `(libro, palabra, cuenta)` en un buffer binario; `MPI_Gather` junta los tamaños y
+`MPI_Gatherv` los bytes. El volumen es pequeño (sólo palabras únicas, no el texto). El rank 0 **no serializa sus
+propios conteos** (los conserva en memoria) y **suma** los parciales del mismo libro que llegan de varios
+procesos antes de armar la matriz.
+
+### 5.5 Medidas anti‑errores de MPI
+
+* **Sin deadlocks:** toda decisión que cambia el flujo colectivo se toma con un valor que **todos** conocen
+  (`Bcast`/`Allreduce`). Si falla una descarga/lectura, **todos** abortan juntos (código 3); nadie queda esperando.
+* El rank 0 difunde los tamaños: todos usan **exactamente los mismos números** para planear.
+* Se comprueba que **todos los procesos ven los mismos archivos** (si usas varios nodos, `--tmp` y los libros
+  deben estar en un sistema de archivos compartido; el programa lo detecta y avisa).
+* `Gatherv` usa contadores `int`: se valida que el total no pase de 2 GB. `sendbuf` nunca es `nullptr`.
+* Una excepción C++ en un proceso llama a `MPI_Abort`. `MPI_Init/Finalize` en `main`.
+* Mientras el rank 0 corre el serial, los demás esperan con `MPI_Ibarrier` + `usleep` (no `MPI_Barrier`, que
+  haría *busy‑wait* y le quitaría CPU, falseando T_serial).
+
+### 5.6 Qué se mide
+
+`T_paralelo` (`MPI_Wtime`, desde una barrera común) incluye: **descarga + tamaños + conteo + comunicación + unir/matriz
++ escritura del CSV**. `T_serial` (`steady_clock`) incluye lo mismo en un solo proceso. Con URLs, serial y
+paralelo descargan **en carpetas distintas y desde cero** (sin caché), para que la comparación sea justa.
+
+---
+
+## 6. Resultados de prueba (importante leer)
+
+Entorno de desarrollo: OpenMPI 4.1.6 en una máquina de **1 solo núcleo**, así que no puede mostrar aceleración de
+CPU; sí valida corrección, balance y paralelismo de E/S.
+
+**a) URLs (7 libros de ~340 KB en un servidor local con 0.6 s de latencia simulada por descarga)**
 
 | q | T paralelo | T serial | Speed-up |
-|---|-----------:|---------:|---------:|
-| 1 | 4.24 s | 4.24 s | 1.00× |
-| 2 | 2.44 s | 4.23 s | 1.74× |
-| 4 | 1.24 s | 4.23 s | 3.42× |
-| 7 | 0.63 s | 4.24 s | 6.69× |
-| 9 (> k) | 0.63 s | 4.26 s | 6.76× |
+|--:|---:|---:|---:|
+| 1 | 4.25 s | 4.24 s | 1.00× |
+| 2 | 2.46 s | 4.24 s | 1.72× |
+| 4 | 1.25 s | 4.24 s | 3.40× |
+| 7 | 0.65 s | 4.25 s | 6.55× |
+| 9 (> k) | 0.65 s | 4.24 s | 6.57× |
 
-* La matriz fue **idéntica** para todo q, **idéntica** a la versión serial standalone y **exacta** contra una
-  implementación independiente en Python (con y sin `--sin-stopwords`).
-* Casos de error probados sin bloqueos: URL con HTTP 404, `k` mayor que las URLs del archivo, `k` inválido,
-  archivo inexistente, opción desconocida, saltos de línea CRLF y URLs duplicadas.
-* **Importante y honesto:** la mejora viene sobre todo de **descargar en paralelo** (la latencia de red
-  domina). En esa prueba de 1 núcleo, el conteo *solo* (archivos locales, sin red) no mejora (≈0.8×), como es
-  de esperar sin núcleos adicionales. En un equipo con varios núcleos el conteo también escala. Con Gutenberg
-  real, la descarga domina el tiempo, por lo que el speed-up > 1.2× es esperable con q ≥ 2; no pude probar
-  contra gutenberg.org desde mi entorno, **corre tú la prueba final** y revisa el valor impreso. Los tiempos
-  de red varían entre ejecuciones; repite si quedas cerca del umbral.
+**b) Archivos locales, corpus sintético de ~3.7 MB (`make test`)**: todo el pipeline dura ~40 ms, y con 1 solo
+núcleo el speed-up es ≈ 0.7–1.0× (no hay núcleos extra y el trabajo es menor que el costo de arrancar MPI). Con
+varios núcleos y corpus grandes el conteo sí escala (el chunking existe para eso).
 
-## 7. Criterios de la rúbrica
+**c) Corrección:** CSV paralelo = CSV serial **byte a byte** en 11 escenarios (q=1, k>q, k=q, k<q, k=1, q=12,
+stopwords, solo letras, chunks de ~1 KB); además **exacto** contra una implementación independiente en Python;
+caso borde con archivo vacío, sólo separadores, palabra de 9 000 caracteres, UTF‑8 y `\r\n`.
+Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los procesos con balance 1.00–1.16.
 
-| Requisito | Dónde |
-|---|---|
-| Versión paralela MPI y versión serial | `bow_mpi.cpp`, `bow_serial.cpp` (+ `run_serial` en `bow_core.hpp`) |
-| Entrada: nº de procesos, listado de URLs (descarga dinámica) | `-np q` / `run.sh`, `data/*.txt`, libcurl |
-| Salida: matriz de Bolsa de Palabras en CSV | `output/bolsa_de_palabras.csv` |
-| Calcular e imprimir speed-up | Fase 6 (reporte) de `bow_mpi.cpp` |
-| Funciona para k libros y q procesos | reparto cíclico; probado q < k, q = k, q > k |
-| Speed-up > 1.2× (si no, −1 punto) | se imprime "CUMPLIDA / NO cumplida" |
-| Código documentado (0.1 pt) | comentarios Doxygen‑style en todos los archivos |
+### Limitaciones (para no llevarse sorpresas)
+
+* **La descarga de un solo archivo no se puede partir** con este diseño: el libro i lo descarga un solo proceso.
+  Con k < q el **conteo** usa todos los procesos, pero la **descarga** sólo a k de ellos; con k=1 el speed-up
+  con URLs es ≈ 1× (la descarga domina). Partirla requeriría peticiones HTTP `Range` (no todos los servidores las aceptan).
+* El speed-up > 1.2× con Gutenberg real viene principalmente de **descargar en paralelo** (k ≥ 2, q ≥ 2); no pude
+  probar contra gutenberg.org desde mi entorno, **ejecuta la prueba final y revisa el valor impreso**. La red
+  varía entre corridas; repite si quedas cerca del umbral.
+* Las descargas se reparten por `i mod q` (no por tamaño): libros de tamaños muy distintos pueden desbalancear la descarga.
+* Varios nodos: hace falta sistema de archivos compartido para `--tmp` (y para los libros locales).
+
+## 7. Decisiones respecto a la especificación del plan
+
+| Plan | Implementado | Motivo |
+|---|---|---|
+| Asignación `task_index mod q` | Reparto **LPT** determinista | Mejor balance con chunks de distinto tamaño; mismo costo (sin comunicación) |
+| Chunk mínimo 256 KB | **64 KB** (configurable) | Con 256 KB, libros de ~300 KB casi no se partían y quedaban procesos ociosos |
+| Corte con cola al final | Corte **parejo** por libro | Sin chunks diminutos |
+| Palabras `[a-z]+` | Letras **y dígitos**, ≥ 2 caracteres; `--solo-letras` da `[a-z]+` | Coincide con el notebook (`CountVectorizer`); el modo del plan está disponible |
+| Enviar y desempaquetar todo | Rank 0 conserva sus conteos | Menos serialización |
+| CSV serial = CSV MPI | Se escribe `*_serial.csv` y se compara **byte a byte** | Verificación automática |
+| Preprocesar | `bow_prep` + `--sin-stopwords` | Descarga previa y limpieza de la licencia de Gutenberg |
 
 ## 8. Problemas frecuentes
 
-* `libcurl` / `curl/curl.h` no encontrado → instala `libcurl4-openssl-dev` (Linux) o `brew install curl open-mpi` (macOS).
-* OpenMPI: *"not enough slots"* → usa `./run.sh` (agrega `--oversubscribe`) o `mpirun --oversubscribe ...`.
-* En contenedores como root: `mpirun --allow-run-as-root ...` (`run.sh` ya lo agrega).
-* Error `HTTP 403/429` de Gutenberg → demasiadas peticiones seguidas; espera unos minutos y reintenta.
-* Si Gutenberg cambia una URL, abre la página del libro en gutenberg.org y usa el formato `cache/epub/<ID>/pg<ID>.txt`.
+* `curl/curl.h` no encontrado → `sudo apt install libcurl4-openssl-dev` (macOS: `brew install curl open-mpi`).
+* OpenMPI *"not enough slots"* → usa `./run.sh` (agrega `--oversubscribe`).
+* En contenedores como root → `mpirun --allow-run-as-root ...` (`run.sh` ya lo hace).
+* `HTTP 403/429` de Gutenberg → demasiadas peticiones seguidas; espera unos minutos, o usa `bow_prep` una vez y trabaja con la carpeta local.
+* Si cambia una URL de Gutenberg, abre la página del libro y usa `cache/epub/<ID>/pg<ID>.txt`.
