@@ -7,8 +7,9 @@
  *
  * Descarga (o lee de carpeta local) los libros, cuenta palabras, arma la matriz
  * y escribe el CSV, midiendo cada etapa. Toda la lógica vive en los .hpp.
- * (bow_mpi ya incluye esta misma versión serial internamente como línea base
- * para imprimir el speed-up automáticamente.)
+ * Es la línea base del speed-up: se corre por separado de bow_mpi y se divide
+ * su tiempo total entre el tiempo paralelo (ver README). Por defecto escribe
+ * output/bag_of_words_serial.csv, para no sobrescribir el CSV paralelo.
  */
 #include <cstdio>
 
@@ -17,6 +18,7 @@
 int main(int argc, char** argv) {
     bow::Job    job;
     std::string err;
+    job.opt.out_path = "output/bag_of_words_serial.csv";   // -o lo reemplaza
     if (!bow::parse_args(argc, argv, job.opt, err)) {
         std::fprintf(stderr, "Error: %s\n", err.c_str());
         bow::print_usage(argv[0]);

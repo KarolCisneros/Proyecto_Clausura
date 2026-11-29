@@ -3,11 +3,10 @@
 #   0) test_tokenizer: prueba exhaustiva (todos los puntos de corte) de los bordes de chunk;
 #   1) genera un corpus sintético con casos borde (archivo vacío, sólo separadores, token de 9000
 #      caracteres, acentos UTF-8, bytes inválidos, \r\n, libros de tamaños muy dispares);
-#   2) para varias combinaciones (k libros, q procesos, opciones) ejecuta bow_mpi y verifica que
-#      el CSV paralelo == CSV serial byte a byte, tanto con la comprobación interna del programa
-#      como comparando contra build/bow_serial con `cmp`;
+#   2) para varias combinaciones (k libros, q procesos, opciones) ejecuta bow_mpi y bow_serial
+#      por separado y verifica con `cmp` que ambos CSV son idénticos byte a byte;
 #   3) si hay python3, compara además contra una implementación independiente en Python;
-#   4) imprime una tabla con tiempos y speed-up.
+#   4) imprime una tabla con tiempos y speed-up (= T_serial / T_paralelo, una sola corrida).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 W=tests/work; L=$W/libros
@@ -32,24 +31,29 @@ printf "\n%-34s %-3s %-3s %-10s %-9s %-9s %-8s %s\n" "caso" "k" "q" "balance" "T
 run_case() {  # nombre  k  q  [opciones...]
   local name="$1" k="$2" q="$3"; shift 3
   local out="$W/out/${name// /_}_p.csv" ref="$W/out/${name// /_}_s.csv"
-  local log; log=$(./run.sh "$q" "$k" --carpeta "$L" -o "$out" --tmp "$W/tmp" "$@" 2>&1); local rc=$?
-  ./build/bow_serial "$k" --carpeta "$L" -o "$ref" --tmp "$W/tmp" "$@" >/dev/null 2>&1
+  rm -f "$out" "$ref"                       # nunca comparar CSV de una ejecución anterior
+  local log log_s rc rc_s
+  log=$(./run.sh "$q" "$k" --carpeta "$L" -o "$out" --tmp "$W/tmp" "$@" 2>&1); rc=$?
+  log_s=$(./build/bow_serial "$k" --carpeta "$L" -o "$ref" --tmp "$W/tmp" "$@" 2>&1); rc_s=$?
   local ok="OK"
-  [ $rc -eq 0 ] || ok="FALLO(rc=$rc)"
-  echo "$log" | grep -q "IDÉNTICOS" || ok="FALLO(CSV!=serial)"
-  cmp -s "$out" "$ref" || ok="FALLO(cmp)"
   if command -v python3 >/dev/null; then
     local ns=0 lo=0
     for a in "$@"; do [ "$a" = "--sin-stopwords" ] && ns=1; [ "$a" = "--solo-letras" ] && lo=1; done
     python3 tests/ref_check.py "$L" "$out" $ns $lo "$k" 2>&1 | grep -q "vocab=OK matriz=OK" || ok="FALLO(python)"
   fi
-  local bal ts tp sp
+  # Si hay varios fallos se reporta el último de esta lista (el más de fondo).
+  cmp -s "$out" "$ref" || ok="FALLO(CSV!=serial)"
+  [ $rc_s -eq 0 ] || ok="FALLO(serial rc=$rc_s)"
+  [ $rc -eq 0 ]   || ok="FALLO(paralelo rc=$rc)"
+  local bal ts tp sp=""
   bal=$(echo "$log" | sed -n 's/.*= \([0-9.]*\) (1.000.*/\1/p')
-  ts=$(echo "$log" | sed -n 's/^SERIAL    total       : \([0-9.]*\) s/\1/p')
+  ts=$(echo "$log_s" | sed -n 's/^TIEMPO SERIAL total   : \([0-9.]*\) s/\1/p')
   tp=$(echo "$log" | sed -n 's/^PARALELO  total       : \([0-9.]*\) s/\1/p')
-  sp=$(echo "$log" | sed -n 's/.*= \([0-9.]*\)x$/\1x/p' | head -1)
+  if [ "$ok" = "OK" ]; then
+    sp=$(awk -v s="$ts" -v p="$tp" 'BEGIN { if (s != "" && p + 0 > 0) printf "%.2fx", s / p }')
+  fi
   printf "%-34s %-3s %-3s %-10s %-9s %-9s %-8s %s\n" "$name" "$k" "$q" "${bal:--}" "${ts:--}" "${tp:--}" "${sp:--}" "$ok"
-  [ "$ok" = "OK" ] && PASS=$((PASS+1)) || { FAIL=$((FAIL+1)); echo "$log" | tail -15; }
+  [ "$ok" = "OK" ] && PASS=$((PASS+1)) || { FAIL=$((FAIL+1)); echo "$log" | tail -15; echo "$log_s" | tail -8; }
 }
 
 run_case "q=1 (un solo proceso)"      8 1

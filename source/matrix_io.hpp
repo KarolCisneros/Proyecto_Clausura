@@ -16,7 +16,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -114,25 +113,6 @@ inline bool write_csv(const Matrix& m, const std::string& path, std::string& err
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) err = "error de escritura en " + path;
     return ok;
-}
-
-/// Compara dos archivos byte a byte (para verificar CSV serial == CSV paralelo).
-inline bool files_identical(const std::string& a, const std::string& b) {
-    std::error_code ec;
-    const auto sa = std::filesystem::file_size(a, ec);
-    if (ec) return false;
-    const auto sb = std::filesystem::file_size(b, ec);
-    if (ec || sa != sb) return false;
-    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
-    if (!fa || !fb) return false;
-    std::vector<char> x(1 << 20), y(1 << 20);
-    while (fa && fb) {
-        fa.read(x.data(), static_cast<std::streamsize>(x.size()));
-        fb.read(y.data(), static_cast<std::streamsize>(y.size()));
-        if (fa.gcount() != fb.gcount()) return false;
-        if (std::memcmp(x.data(), y.data(), static_cast<std::size_t>(fa.gcount())) != 0) return false;
-    }
-    return true;
 }
 
 // ============================================================================

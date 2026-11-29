@@ -1,7 +1,8 @@
 # Proyecto Clausura — Bolsa de Palabras con MPI (C++)
 
 Cómputo Paralelo y en la Nube. Versión **serial** y versión **paralela (MPI)** que construyen la matriz
-de Bolsa de Palabras (BoW) de **k libros** con **q procesos**, la guardan en **CSV** e imprimen el **speed-up**.
+de Bolsa de Palabras (BoW) de **k libros** (la paralela con **q procesos**) y la guardan en **CSV**.
+Son dos programas independientes: el **speed-up** se obtiene corriendo ambos por separado ([sección 3.1](#31-cómo-obtener-el-speed-up)).
 Los libros pueden venir de una **lista de URLs** (Project Gutenberg) o, si no hay URLs, de una **carpeta local**
 con archivos `.txt`.
 
@@ -20,9 +21,9 @@ proyecto/
 │   ├── tokenizer.hpp         # tokenización/conteo por RANGO de bytes (con bordes de palabra exactos)
 │   ├── corpus.hpp            # argumentos, fuente de libros (URLs/carpeta), descarga, plan de chunks, reparto LPT
 │   ├── matrix_io.hpp         # matriz libros×vocabulario, escritura del CSV, serialización para MPI
-│   ├── serial_pipeline.hpp   # pipeline serial completo (línea base del speed-up)
+│   ├── serial_pipeline.hpp   # pipeline serial completo (lo usa bow_serial)
 │   ├── bow_serial.cpp        # programa SERIAL independiente
-│   ├── bow_mpi.cpp           # programa PARALELO (MPI) + serial interno + speed-up
+│   ├── bow_mpi.cpp           # programa PARALELO (MPI)
 │   └── bow_prep.cpp          # preprocesamiento: descarga una lista a una carpeta y limpia Gutenberg
 ├── data/
 │   ├── urls.txt              # lista de ejemplo (6 libros de Gutenberg)
@@ -44,6 +45,9 @@ make          # build/bow_mpi, build/bow_serial, build/bow_prep   (flags: -O3 -s
 make test     # prueba exhaustiva de bordes (UTF-8) + serial == paralelo en 11 escenarios + tiempos/speed-up
 ```
 
+`make test` corre `bow_mpi` y `bow_serial` por separado en cada escenario, compara sus CSV con `cmp` (y contra Python,
+si está instalado) y calcula el speed-up con una sola corrida de cada uno. Para reportar resultados usa la sección 3.1.
+
 ## 3. Uso
 
 ```bash
@@ -61,7 +65,7 @@ make test     # prueba exhaustiva de bordes (UTF-8) + serial == paralelo en 11 e
 # Equivalente sin el script
 mpirun -np 4 build/bow_mpi 6 data/urls.txt
 
-# Sólo la versión serial
+# Versión serial (programa aparte, mismos argumentos)
 build/bow_serial 6 data/urls.txt
 ```
 
@@ -71,13 +75,100 @@ argumento y agrega `--oversubscribe` (OpenMPI) si pides más procesos que núcle
 | Opción | Efecto |
 |---|---|
 | `--carpeta DIR` | usa todos los `*.txt` de `DIR` (orden alfabético), ignora la lista |
-| `-o RUTA` | CSV de salida (defecto `output/bag_of_words.csv`) |
+| `-o RUTA` | CSV de salida (defecto `output/bag_of_words.csv`; en `bow_serial`, `output/bag_of_words_serial.csv`) |
 | `--tmp DIR` | carpeta de descargas temporales (defecto `tmp_libros/`) |
 | `--reusar-descargas` | no vuelve a descargar archivos ya presentes en `--tmp` (y no los borra) |
 | `--sin-stopwords` | elimina palabras vacías del **inglés y del español** (`the`, `of`, `de`, `la`, ...) |
 | `--solo-letras` | palabras sólo con letras, sin dígitos (por defecto letras **y dígitos**) |
 | `--chunk-kb N` | tamaño **mínimo** de chunk en KB (defecto 64) |
 | `--chunks-por-proc N` | chunks objetivo por proceso (defecto 4); más = reparto más fino |
+
+### 3.1 Cómo obtener el speed-up
+
+Todos los comandos se ejecutan desde la carpeta raíz del proyecto.
+
+**Paso 0. Compilar desde cero**
+
+```bash
+make clean && make
+```
+
+**Paso 1. Preparar los libros** (recomendado: mide cómputo y archivos, sin el ruido de la red). Si ya tienes los `.txt` en `data/libros/`, omítelo.
+
+```bash
+build/bow_prep data/urls.txt data/libros --limpiar
+```
+
+**Paso 2. Correr la versión serial** y anotar `TIEMPO SERIAL total`
+
+```bash
+build/bow_serial todos --carpeta data/libros
+# genera output/bag_of_words_serial.csv
+```
+
+**Paso 3. Correr la versión paralela** (aquí con 4 procesos) y anotar `PARALELO  total`
+
+```bash
+./run.sh 4 todos --carpeta data/libros
+# equivalente: mpirun -np 4 build/bow_mpi todos --carpeta data/libros
+# genera output/bag_of_words.csv
+```
+
+**Paso 4. Comprobar que ambos resultados son idénticos**
+
+```bash
+cmp output/bag_of_words_serial.csv output/bag_of_words.csv && echo "IDENTICOS"
+```
+
+Si `cmp` reporta una diferencia, los tiempos no son comparables: revisa que ambos hayan recibido los mismos argumentos.
+
+**Paso 5. Calcular speed-up y eficiencia**
+
+$$S(q)=\frac{T_{\text{serial}}}{T_{\text{paralelo}}(q)},\qquad E(q)=\frac{S(q)}{q}$$
+
+```bash
+# sustituye por tus tiempos:  Ts = serial, Tp = paralelo, q = procesos
+awk -v Ts=1.45 -v Tp=1.05 -v q=2 'BEGIN { S = Ts/Tp; printf "speed-up = %.2fx | eficiencia = %.1f %%\n", S, 100*S/q }'
+```
+
+La meta del proyecto se cumple si $S(q) > 1.2$.
+
+#### Medición recomendada (varias repeticiones y varios q)
+
+Un solo tiempo varía bastante. Haz una corrida de calentamiento (para que los dos programas encuentren los libros en la
+caché del sistema), repite 5 veces y usa la **mediana** (el 3.er valor ya ordenado):
+
+```bash
+build/bow_serial todos --carpeta data/libros > /dev/null      # calentamiento
+
+# Serial: 5 tiempos ordenados
+for i in 1 2 3 4 5; do
+  build/bow_serial todos --carpeta data/libros | grep "TIEMPO SERIAL" | awk '{print $(NF-1)}'
+done | sort -n
+
+# Paralelo: 5 tiempos ordenados por cada q
+for q in 2 4 8; do
+  echo "q = $q"
+  for i in 1 2 3 4 5; do
+    ./run.sh $q todos --carpeta data/libros | grep "PARALELO  total" | awk '{print $(NF-1)}'
+  done | sort -n
+done
+```
+
+Usa un q no mayor que el número de núcleos (`nproc`); con más procesos que núcleos compiten por la CPU.
+
+#### Speed-up incluyendo la descarga desde URLs
+
+```bash
+build/bow_serial 6 data/urls.txt
+./run.sh 4 6 data/urls.txt
+cmp output/bag_of_words_serial.csv output/bag_of_words.csv && echo "IDENTICOS"
+```
+
+* **No uses `--reusar-descargas`** al medir: ambos deben descargar desde cero (usan carpetas distintas, `tmp_libros/serial` y `tmp_libros/par`).
+* Pasa a los dos programas **los mismos** `k`, lista o carpeta, `--sin-stopwords` y `--solo-letras`.
+* Este speed-up incluye el efecto de descargar en paralelo, así que repórtalo aparte del medido con archivos locales.
+* Repetir muchas descargas seguidas puede provocar un `HTTP 403/429` de Gutenberg.
 
 ### Formato de la lista de URLs
 
@@ -98,11 +189,11 @@ El reporte imprime qué fuente se usó.
 
 ### Salidas
 
-* **`output/bag_of_words.csv`**: línea 1 = vocabulario (orden alfabético); luego **una fila por libro** en el
+* **`output/bag_of_words.csv`** (lo escribe `bow_mpi`): línea 1 = vocabulario (orden alfabético); luego **una fila por libro** en el
   orden de entrada, con la frecuencia de cada palabra (0 si no aparece). Se carga con `pd.read_csv(...)`.
-* **`output/bag_of_words_serial.csv`**: el CSV de la versión serial interna; se compara **byte a byte** con el paralelo.
-* **Consola (rank 0):** fuente, k, q, corpus y chunks, balance de carga, tiempos por fase, T_serial, T_paralelo,
-  **speed-up**, eficiencia y si se cumple la meta de 1.2×.
+* **`output/bag_of_words_serial.csv`** (lo escribe `bow_serial`): mismo formato; debe ser idéntico **byte a byte** al paralelo.
+* **Consola de `bow_mpi` (rank 0):** fuente, k, q, corpus y chunks, balance de carga y tiempos del paralelo por fase.
+* **Consola de `bow_serial`:** fuente, k, tamaño de la matriz y tiempos del serial por etapa.
 
 ---
 
@@ -148,7 +239,6 @@ Cada rank: lee SÓLO sus chunks ─▶ cuenta palabras ─▶ unordered_map por 
 Allreduce (¿hubo errores? ¿tamaño total?)
 Ranks ≠ 0: empaquetan conteos ──Gather + Gatherv──▶ Rank 0
 Rank 0: suma parciales ─▶ unión de vocabularios ─▶ matriz ─▶ CSV
-Rank 0: corre el SERIAL (los demás duermen) ─▶ compara CSV ─▶ speed-up
 ```
 
 ### 5.1 Chunks
@@ -212,18 +302,20 @@ procesos antes de armar la matriz.
   deben estar en un sistema de archivos compartido; el programa lo detecta y avisa).
 * `Gatherv` usa contadores `int`: se valida que el total no pase de 2 GB. `sendbuf` nunca es `nullptr`.
 * Una excepción C++ en un proceso llama a `MPI_Abort`. `MPI_Init/Finalize` en `main`.
-* Mientras el rank 0 corre el serial, los demás esperan con `MPI_Ibarrier` + `usleep` (no `MPI_Barrier`, que
-  haría *busy‑wait* y le quitaría CPU, falseando T_serial).
 
 ### 5.6 Qué se mide
 
-`T_paralelo` (`MPI_Wtime`, desde una barrera común) incluye: **descarga + tamaños + conteo + comunicación + unir/matriz
-+ escritura del CSV**. `T_serial` (`steady_clock`) incluye lo mismo en un solo proceso. Con URLs, serial y
-paralelo descargan **en carpetas distintas y desde cero** (sin caché), para que la comparación sea justa.
+`T_paralelo` (`bow_mpi`, con `MPI_Wtime` desde una barrera común) incluye: **descarga + tamaños + conteo + comunicación
++ unir/matriz + escritura del CSV**. `T_serial` (`bow_serial`, con `steady_clock`) incluye lo mismo en un solo proceso.
+Ninguno cuenta el arranque del programa ni la lectura de argumentos. Con URLs, cada programa descarga en su propia carpeta;
+sin `--reusar-descargas` ambos parten de cero.
 
 ---
 
 ## 6. Resultados de prueba (importante leer)
+
+> Los resultados de esta sección se obtuvieron con la versión anterior, en la que `bow_mpi` corría el serial al final.
+> Para reportar resultados actuales, mide con los pasos de la sección 3.1.
 
 Entorno de desarrollo: OpenMPI 4.1.6 en una máquina de **1 solo núcleo**, así que no puede mostrar aceleración de
 CPU; sí valida corrección, balance y paralelismo de E/S.
@@ -254,7 +346,7 @@ Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los 
   Con k < q el **conteo** usa todos los procesos, pero la **descarga** sólo a k de ellos; con k=1 el speed-up
   con URLs es ≈ 1× (la descarga domina). Partirla requeriría peticiones HTTP `Range` (no todos los servidores las aceptan).
 * El speed-up > 1.2× con Gutenberg real viene principalmente de **descargar en paralelo** (k ≥ 2, q ≥ 2); no pude
-  probar contra gutenberg.org desde mi entorno, **ejecuta la prueba final y revisa el valor impreso**. La red
+  probar contra gutenberg.org desde mi entorno, **ejecuta la prueba final y calcula el speed-up (sección 3.1)**. La red
   varía entre corridas; repite si quedas cerca del umbral.
 * Las descargas se reparten por `i mod q` (no por tamaño): libros de tamaños muy distintos pueden desbalancear la descarga.
 * Varios nodos: hace falta sistema de archivos compartido para `--tmp` (y para los libros locales).
@@ -276,7 +368,7 @@ Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los 
 | Corte con cola al final | Corte **parejo** por libro | Sin chunks diminutos |
 | Palabras `[a-z]+` | Letras **y dígitos** y **letras acentuadas UTF-8**, ≥ 2 letras; `--solo-letras` quita los dígitos | Libros en español y en inglés; coincide con el notebook (`CountVectorizer`) |
 | Enviar y desempaquetar todo | Rank 0 conserva sus conteos | Menos serialización |
-| CSV serial = CSV MPI | Se escribe `*_serial.csv` y se compara **byte a byte** | Verificación automática |
+| CSV serial = CSV MPI | Cada programa escribe su CSV y se comparan **byte a byte** con `cmp` | Programas independientes y más simples |
 | Preprocesar | `bow_prep` + `--sin-stopwords` | Descarga previa y limpieza de la licencia de Gutenberg |
 
 ## 8. Problemas frecuentes

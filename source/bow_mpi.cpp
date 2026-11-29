@@ -1,6 +1,6 @@
 /**
  * @file bow_mpi.cpp
- * @brief Versión PARALELA (MPI) de la Bolsa de Palabras + línea base serial + speed-up.
+ * @brief Versión PARALELA (MPI) de la Bolsa de Palabras.
  *
  * Uso:  mpirun -np <q> ./bow_mpi <num_libros|todos> [lista.txt] [opciones]
  *       (o bien:  ./run.sh <q> <num_libros|todos> [lista.txt] [opciones])
@@ -22,50 +22,29 @@
  *          empaquetados, viajan al rank 0.
  *  Fase 6  Rank 0: suma a sus propios conteos los parciales recibidos (SUMANDO los del
  *          mismo libro), construye la matriz y escribe el CSV.
- *  Fase 7  Línea base SERIAL en rank 0 (mientras los demás duermen sin gastar CPU),
- *          comparación byte a byte de ambos CSV y reporte del speed-up.
  *
  * Tiempo paralelo = desde una barrera común hasta que el CSV está escrito
- * (descarga + conteo + comunicación + matriz + CSV). Tiempo serial = lo mismo en
- * un solo proceso.
+ * (descarga + conteo + comunicación + matriz + CSV). La versión serial es un
+ * programa aparte (bow_serial) que mide las mismas etapas; el speed-up se obtiene
+ * corriendo ambos por separado (ver README).
  *
  * REGLA DE ORO CONTRA DEADLOCKS: toda decisión que cambia el flujo de llamadas
  * colectivas se toma con un valor que TODOS conocen (Bcast/Allreduce). Ningún
  * proceso sale de run() por un error local: primero se acuerda globalmente.
  */
 #include <mpi.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <climits>
 #include <cstdio>
 
-#include "serial_pipeline.hpp"
+#include "corpus.hpp"
+#include "matrix_io.hpp"
+#include "tokenizer.hpp"
 
 namespace {
 
 using u64 = std::uint64_t;
-
-/**
- * Barrera que NO consume CPU al esperar: MPI_Ibarrier + sondeo con dormidas de
- * 1 ms. (MPI_Barrier hace "busy-wait": mientras el rank 0 corre el baseline
- * serial, los demás girarían al 100 % robándole núcleos y falseando su tiempo.)
- */
-void idle_barrier(MPI_Comm comm) {
-    MPI_Request req;
-    MPI_Ibarrier(comm, &req);
-    int done = 0;
-    while (!done) {
-        MPI_Test(&req, &done, MPI_STATUS_IGNORE);
-        if (!done) usleep(1000);
-    }
-}
-
-/// "ruta/salida.csv" -> "ruta/salida_serial.csv"
-std::string serial_csv_path(const std::string& csv) {
-    bow::fs::path p(csv);
-    return (p.parent_path() / (p.stem().string() + "_serial" + p.extension().string())).string();
-}
 
 /// Todo el programa. Devuelve el código de salida (idéntico en todos los procesos).
 int run(int argc, char** argv, int rank, int size) {
@@ -307,17 +286,6 @@ int run(int argc, char** argv, int rank, int size) {
     // Limpieza de las descargas paralelas (fuera de la medición; todos ya terminaron de leer).
     if (rank == 0 && remote && !job.opt.reuse) bow::cleanup_dir(par_dir);
 
-    // ------------------------------------------------------------------
-    // Fase 7: línea base SERIAL en rank 0; los demás duermen.
-    // ------------------------------------------------------------------
-    bow::SerialResult ser;
-    bool              ser_ok = false;
-    std::string       ser_err;
-    const std::string ser_csv = serial_csv_path(job.opt.out_path);
-    if (rank == 0)
-        ser_ok = bow::run_serial_pipeline(job, (bow::fs::path(job.opt.tmp_dir) / "ser").string(), ser_csv, ser, ser_err);
-    idle_barrier(comm);
-
     if (rank != 0) return 0;
 
     // ------------------------------------------------------------------
@@ -350,24 +318,8 @@ int run(int argc, char** argv, int rank, int size) {
     std::printf("   comunicación (Gather): %.4f s\n", t_comm);
     std::printf("   unir + matriz        : %.4f s\n", t_asm);
     std::printf("   escritura CSV        : %.4f s\n", t_csv);
-    int rc = 0;
-    if (ser_ok) {
-        std::printf("SERIAL    total       : %.4f s\n", ser.t_total);
-        std::printf("   descarga %.4f | conteo %.4f | matriz %.4f | CSV %.4f\n", ser.t_download, ser.t_count,
-                    ser.t_matrix, ser.t_csv);
-        const bool same = bow::files_identical(par_csv, ser_csv);
-        std::printf("-----------------------------------------------------------------\n");
-        std::printf("CSV paralelo == CSV serial (byte a byte) : %s\n", same ? "IDÉNTICOS" : "¡DIFIEREN!");
-        const double speedup = ser.t_total / t_par;
-        std::printf("SPEED-UP  = T_serial / T_paralelo = %.4f / %.4f = %.2fx\n", ser.t_total, t_par, speedup);
-        std::printf("Eficiencia = speed-up / q = %.1f %%\n", 100.0 * speedup / size);
-        std::printf("Meta del proyecto (speed-up > 1.2x): %s\n", speedup > 1.2 ? "CUMPLIDA" : "NO cumplida");
-        if (!same) rc = 5;
-    } else {
-        std::fprintf(stderr, "Aviso: falló la línea base serial (%s); no se calcula speed-up.\n", ser_err.c_str());
-    }
     std::printf("=================================================================\n");
-    return rc;
+    return 0;
 }
 
 }  // namespace

@@ -3,7 +3,7 @@
 #   ./run.sh 4 6 data/urls.txt                 # 6 libros desde URLs, 4 procesos
 #   ./run.sh 4 todos --carpeta data/libros     # todos los .txt de una carpeta local
 #   ./run.sh 4 todos                           # data/urls.txt si existe; si no, data/libros/
-# Compila si hace falta y lanza bow_mpi (que incluye la versión serial y el speed-up).
+# Compila si falta bow_mpi y lanza SOLO la versión paralela (serial y speed-up: README, 3.1).
 set -euo pipefail
 if [ "$#" -lt 2 ]; then
   sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2
