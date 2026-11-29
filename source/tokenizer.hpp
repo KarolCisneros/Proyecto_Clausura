@@ -8,20 +8,23 @@
  * resultados son idénticos por construcción (siempre que los bordes estén bien
  * resueltos, que es lo delicado y está explicado abajo).
  *
- * Definición de palabra (equivalente a CountVectorizer de scikit-learn sobre texto ASCII):
- *   - minúsculas;
- *   - token = secuencia MÁXIMA de letras/dígitos ASCII [A-Za-z0-9]
- *     (o sólo letras [A-Za-z] con TokenOptions::letters_only);
- *   - se descartan tokens de 1 carácter;
- *   - cualquier otro byte (puntuación, espacios, bytes UTF-8 > 127) es separador.
+ * DEFINICIÓN DE PALABRA (texto en UTF-8; inglés, español, francés, portugués, alemán, italiano)
+ *   - Una "letra" es:  a-z / A-Z (1 byte), dígitos 0-9 (1 byte, salvo con letters_only),
+ *     o una letra latina con acento de 2 bytes en UTF-8: À-Ö Ø-ö ø-ÿ (incluye á é í ó ú ü ñ ç ß ...) y Œ/œ.
+ *     (× y ÷ NO son letras.)
+ *   - Se pasa a MINÚSCULA (A→a, É→é, Ñ→ñ, Œ→œ).
+ *   - Palabra = secuencia máxima de letras. Se descartan palabras de 1 sola LETRA (no de 1 byte).
+ *   - Cualquier otro byte (puntuación, espacios, comillas “ ” ’, guiones —, ¿ ¡, bytes inválidos)
+ *     es SEPARADOR. Sólo hay que reconocer letras; todo lo demás corta la palabra solo.
  *
- * REGLA DE PROPIEDAD DE PALABRAS EN LOS BORDES (garantiza 0 palabras partidas o duplicadas):
+ * REGLA DE PROPIEDAD EN LOS BORDES (garantiza 0 palabras partidas o duplicadas):
  *   "Un chunk [s, e) es dueño de las palabras cuyo PRIMER byte está en [s, e)".
- *   - Al inicio: si s > 0 y el byte s-1 es de palabra, la palabra en curso empezó
- *     en un chunk anterior (que la completará): se descarta hasta el primer separador.
- *   - Al final: una palabra que empieza antes de e se lee COMPLETA aunque termine
- *     después de e (se leen unos bytes extra hasta el siguiente separador).
- *   Como los chunks particionan [0, n), cada palabra tiene exactamente un dueño.
+ *   - Al inicio: si la palabra en curso empezó en un chunk anterior (incluido el caso de que
+ *     el corte caiga ENTRE los dos bytes de una letra acentuada), se descarta hasta el primer separador.
+ *   - Al final: una palabra que empieza antes de e se lee COMPLETA aunque termine después
+ *     (se leen bytes extra hasta el siguiente separador).
+ *   Como los chunks particionan [0, n) y UTF-8 es autosincronizable (un byte de continuación nunca
+ *   puede iniciar una letra), cada palabra tiene exactamente un dueño.
  */
 #ifndef BOW_TOKENIZER_HPP
 #define BOW_TOKENIZER_HPP
@@ -45,32 +48,82 @@ using Counts = std::unordered_map<std::string, std::uint32_t>;
 
 /// Opciones de preprocesamiento del texto.
 struct TokenOptions {
-    bool remove_stopwords = false;  ///< quitar palabras vacías del inglés (the, of, ...)
-    bool letters_only     = false;  ///< sólo letras [a-z]+ (por defecto letras y dígitos, como el notebook)
+    bool remove_stopwords = false;  ///< quitar palabras vacías (inglés y español)
+    bool letters_only     = false;  ///< sólo letras, sin dígitos (por defecto letras y dígitos, como el notebook)
 };
 
+using Table = std::array<unsigned char, 256>;
+
 /**
- * Tabla de 256 entradas: para cada byte, su versión en minúscula si pertenece a
- * una palabra; 0 si es separador. Una consulta de tabla por byte reemplaza a
- * isalnum()+tolower() (más rápido y sin depender del locale).
+ * Tabla de 256 entradas para los bytes ASCII: su versión en minúscula si es letra
+ * (o dígito, según letters_only); 0 si es separador. Los bytes >= 128 (letras
+ * acentuadas de 2 bytes) NO se resuelven aquí sino en letter_at().
  */
-inline const std::array<unsigned char, 256>& token_table(bool letters_only) {
+inline const Table& token_table(bool letters_only) {
     static const auto make = [](bool digits) {
-        std::array<unsigned char, 256> a{};
+        Table a{};
         if (digits)
             for (int c = '0'; c <= '9'; ++c) a[c] = static_cast<unsigned char>(c);
         for (int c = 'a'; c <= 'z'; ++c) a[c] = static_cast<unsigned char>(c);
         for (int c = 'A'; c <= 'Z'; ++c) a[c] = static_cast<unsigned char>(c - 'A' + 'a');
         return a;
     };
-    static const std::array<unsigned char, 256> with_digits = make(true);
-    static const std::array<unsigned char, 256> only_letters = make(false);
+    static const Table with_digits  = make(true);
+    static const Table only_letters = make(false);
     return letters_only ? only_letters : with_digits;
 }
 
-/// Stopwords del inglés (lista de NLTK). Sólo se usan con --sin-stopwords.
+/**
+ * Letras latinas de 2 bytes en UTF-8. `lead` es el primer byte y `b2` el segundo.
+ * Devuelve el SEGUNDO byte de la letra en minúscula, o 0 si no es una letra.
+ *   - 0xC3 0x80..0xBF  = U+00C0..U+00FF (À..ÿ), menos × (C3 97) y ÷ (C3 B7).
+ *     Las mayúsculas U+00C0..U+00DE pasan a minúscula sumando 0x20 al segundo byte; ß (C3 9F) y
+ *     las minúsculas se quedan igual.
+ *   - 0xC5 0x92 / 0x93 = Œ / œ  (Œ pasa a œ).
+ */
+inline unsigned char latin_lower_second(unsigned char lead, unsigned char b2) {
+    if (lead == 0xC3) {
+        if (b2 < 0x80 || b2 > 0xBF) return 0;
+        if (b2 == 0x97 || b2 == 0xB7) return 0;             // × ÷
+        return b2 <= 0x9E ? static_cast<unsigned char>(b2 + 0x20) : b2;
+    }
+    if (lead == 0xC5 && (b2 == 0x92 || b2 == 0x93)) return 0x93;
+    return 0;
+}
+
+/**
+ * ¿Empieza una LETRA en la posición i? Devuelve su longitud en bytes (1 ó 2) y deja en
+ * out[0..longitud) su forma en minúscula; devuelve 0 si en i no empieza una letra
+ * (separador, byte de continuación suelto, secuencia UTF-8 inválida o truncada).
+ */
+inline int letter_at(const unsigned char* p, std::size_t i, std::size_t n, const Table& tbl,
+                     unsigned char out[2]) {
+    const unsigned char c = p[i];
+    if (c < 0x80) {
+        const unsigned char m = tbl[c];
+        if (!m) return 0;
+        out[0] = m;
+        return 1;
+    }
+    if (i + 1 < n) {
+        const unsigned char m2 = latin_lower_second(c, p[i + 1]);
+        if (m2) { out[0] = c; out[1] = m2; return 2; }
+    }
+    return 0;
+}
+
+/// ¿Termina una letra exactamente justo antes de la posición i (es decir, cubre el byte i-1)?
+inline bool letter_ends_at(const unsigned char* p, std::size_t i, std::size_t n, const Table& tbl) {
+    unsigned char tmp[2];
+    if (i >= 1 && p[i - 1] < 0x80 && tbl[p[i - 1]]) return true;
+    if (i >= 2 && letter_at(p, i - 2, n, tbl, tmp) == 2) return true;
+    return false;
+}
+
+/// Stopwords: inglés (lista de NLTK) y español (lista básica de uso común). Sólo con --sin-stopwords.
 inline const std::unordered_set<std::string>& stopwords() {
     static const std::unordered_set<std::string> s = {
+        // --- inglés ---
         "i","me","my","myself","we","our","ours","ourselves","you","your","yours","yourself",
         "yourselves","he","him","his","himself","she","her","hers","herself","it","its","itself",
         "they","them","their","theirs","themselves","what","which","who","whom","this","that",
@@ -82,14 +135,28 @@ inline const std::unordered_set<std::string>& stopwords() {
         "all","any","both","each","few","more","most","other","some","such","no","nor","not",
         "only","own","same","so","than","too","very","can","will","just","don","should","now",
         "ll","re","ve","ain","aren","couldn","didn","doesn","hadn","hasn","haven","isn","ma",
-        "mightn","mustn","needn","shan","shouldn","wasn","weren","won","wouldn"};
+        "mightn","mustn","needn","shan","shouldn","wasn","weren","won","wouldn",
+        // --- español ---
+        "de","la","que","el","en","los","del","se","las","por","un","para","con","no","una","su",
+        "al","lo","como","más","pero","sus","le","ya","este","sí","porque","esta","entre","cuando",
+        "muy","sin","sobre","también","me","hasta","hay","donde","quien","desde","todo","nos",
+        "durante","todos","uno","les","ni","contra","otros","ese","eso","ante","ellos","esto",
+        "antes","algunos","qué","unos","yo","otro","otras","otra","él","tanto","esa","estos",
+        "mucho","quienes","nada","muchos","cual","poco","ella","estar","estas","algunas","algo",
+        "nosotros","mi","mis","tú","te","ti","tu","tus","ellas","nosotras","vosotros","vosotras",
+        "os","mío","mía","míos","mías","tuyo","tuya","tuyos","tuyas","suyo","suya","suyos","suyas",
+        "nuestro","nuestra","nuestros","nuestras","vuestro","vuestra","vuestros","vuestras","esos",
+        "esas","es","son","ser","era","eran","fue","fueron","ha","han","había","habían","está",
+        "están","estaba","estaban","soy","eres","somos","sido","tiene","tienen","tengo","aquí",
+        "allí","ahí","así","aún","cada","cómo","cuál","dónde","quién","pues","sea","sean"};
     return s;
 }
 
 /**
  * Cuenta las palabras "propias" del chunk [s, e) dentro de un buffer en memoria.
  *
- * @param data,n   buffer completo (puede incluir 1 byte ANTES de s y bytes DESPUÉS de e)
+ * @param data,n   buffer completo (debe incluir hasta 2 bytes ANTES de s y los bytes DESPUÉS de e
+ *                 necesarios para terminar la última palabra)
  * @param s,e      límites del chunk dentro del buffer (0 <= s <= e <= n)
  * @param counts   se ACUMULA aquí (permite sumar varios chunks del mismo libro)
  *
@@ -97,24 +164,37 @@ inline const std::unordered_set<std::string>& stopwords() {
  */
 inline void count_in_buffer(const char* data, std::size_t n, std::size_t s, std::size_t e,
                             const TokenOptions& o, Counts& counts) {
-    const auto&          tbl = token_table(o.letters_only);
+    const Table&         tbl = token_table(o.letters_only);
     const unsigned char* p   = reinterpret_cast<const unsigned char*>(data);
     std::size_t          i   = s;
+    unsigned char        u[2];
+    int                  L = 0;
 
-    // Borde inicial: si el byte anterior es de palabra, la palabra en curso es del chunk previo.
-    if (s > 0 && tbl[p[s - 1]])
-        while (i < n && tbl[p[i]]) ++i;
+    // Borde inicial: ¿la palabra en curso empezó en un chunk anterior? Entonces no es nuestra.
+    //  (a) el corte cae ENTRE los 2 bytes de una letra: la letra empieza en s-1 y su palabra es del chunk previo;
+    //  (b) justo antes de s termina una letra y en s sigue otra letra: la palabra continúa.
+    if (s > 0) {
+        const bool straddle = (p[s - 1] >= 0xC0 && letter_at(p, s - 1, n, tbl, u) == 2);
+        if (straddle) i = s + 1;                                   // saltar el 2º byte de esa letra
+        if (straddle || letter_ends_at(p, s, n, tbl))
+            while (i < n && (L = letter_at(p, i, n, tbl, u)) > 0) i += static_cast<std::size_t>(L);
+    }
 
     std::string tok;
     tok.reserve(64);
     while (i < e) {                                   // sólo palabras que EMPIEZAN antes de e
-        if (!tbl[p[i]]) { ++i; continue; }            // separador: avanzar
+        L = letter_at(p, i, n, tbl, u);
+        if (L == 0) { ++i; continue; }                // separador: avanzar
         tok.clear();
-        while (i < n && tbl[p[i]]) {                  // leer la palabra completa (puede pasar de e)
-            tok.push_back(static_cast<char>(tbl[p[i]]));
-            ++i;
-        }
-        if (tok.size() < 2) continue;                 // descartar 1 carácter
+        std::size_t nletters = 0;
+        do {                                          // leer la palabra completa (puede pasar de e)
+            tok.push_back(static_cast<char>(u[0]));
+            if (L == 2) tok.push_back(static_cast<char>(u[1]));
+            ++nletters;
+            i += static_cast<std::size_t>(L);
+            L = (i < n) ? letter_at(p, i, n, tbl, u) : 0;
+        } while (L > 0);
+        if (nletters < 2) continue;                   // descartar palabras de 1 sola letra
         if (o.remove_stopwords && stopwords().count(tok)) continue;
         ++counts[tok];                                // inserta con 0 si no existe, luego incrementa
     }
@@ -133,8 +213,8 @@ inline bool pread_full(int fd, char* dst, std::uint64_t len, std::uint64_t off) 
 
 /**
  * Lee del archivo `path` (de tamaño `file_size`) el rango [start, end) y cuenta
- * sus palabras propias en `counts`. Lee ADEMÁS 1 byte antes (para saber si
- * start cae a mitad de palabra) y los bytes necesarios después de `end` para
+ * sus palabras propias en `counts`. Lee ADEMÁS hasta 2 bytes antes de `start` (para saber si el
+ * chunk arranca a mitad de palabra o de letra) y los bytes necesarios después de `end` para
  * terminar la última palabra. `buf` es un búfer reutilizable (evita realocar).
  *
  * Con start = 0 y end = file_size es exactamente la versión serial.
@@ -147,17 +227,20 @@ inline bool count_file_range(const std::string& path, std::uint64_t file_size, s
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "no se pudo abrir " + path; return false; }
 
-    const auto&         tbl = token_table(o.letters_only);
-    const std::uint64_t lo  = start > 0 ? start - 1 : 0;
+    const Table&        tbl = token_table(o.letters_only);
+    const std::uint64_t lo  = start >= 2 ? start - 2 : 0;
     std::uint64_t       hi  = end;
-    bool                ok  = true;
     buf.resize(static_cast<std::size_t>(hi - lo));
-    ok = pread_full(fd, &buf[0], hi - lo, lo);
-    // Extensión: si el último byte es de palabra, seguir leyendo hasta un separador (o fin de archivo).
-    while (ok && hi < file_size && tbl[static_cast<unsigned char>(buf.back())]) {
+    bool ok = pread_full(fd, &buf[0], hi - lo, lo);
+    // Extensión: mientras el buffer termine en una letra, o en el primer byte de una posible letra
+    // de 2 bytes, seguir leyendo hasta un separador (o fin de archivo).
+    while (ok && hi < file_size) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(buf.data());
+        const std::size_t    m = buf.size();
+        if (!(letter_ends_at(p, m, m, tbl) || p[m - 1] >= 0xC0)) break;
         std::uint64_t add = std::min<std::uint64_t>(4096, file_size - hi);
-        buf.resize(buf.size() + static_cast<std::size_t>(add));
-        ok = pread_full(fd, &buf[buf.size() - static_cast<std::size_t>(add)], add, hi);
+        buf.resize(m + static_cast<std::size_t>(add));
+        ok = pread_full(fd, &buf[m], add, hi);
         hi += add;
     }
     ::close(fd);

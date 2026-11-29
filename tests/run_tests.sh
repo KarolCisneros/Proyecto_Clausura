@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Pruebas automáticas (make test):
+#   0) test_tokenizer: prueba exhaustiva (todos los puntos de corte) de los bordes de chunk;
 #   1) genera un corpus sintético con casos borde (archivo vacío, sólo separadores, token de 9000
-#      caracteres, UTF-8, \r\n, libros de tamaños muy dispares);
+#      caracteres, acentos UTF-8, bytes inválidos, \r\n, libros de tamaños muy dispares);
 #   2) para varias combinaciones (k libros, q procesos, opciones) ejecuta bow_mpi y verifica que
 #      el CSV paralelo == CSV serial byte a byte, tanto con la comprobación interna del programa
 #      como comparando contra build/bow_serial con `cmp`;
@@ -22,6 +23,9 @@ if [ ! -f "$L/01_grande.txt" ]; then
   awk 'BEGIN{for(i=0;i<9000;i++) printf "z"; printf " fin\n"}' > "$L/07_token_larguisimo.txt"
   awk -v seed=8 -v words=150000 -f tests/gen_corpus.awk > "$L/08_grande2.txt"
 fi
+
+echo ">> Prueba exhaustiva de bordes de chunk (UTF-8)"
+./build/test_tokenizer | tail -3 || { echo "FALLÓ test_tokenizer"; exit 1; }
 
 PASS=0; FAIL=0
 printf "\n%-34s %-3s %-3s %-10s %-9s %-9s %-8s %s\n" "caso" "k" "q" "balance" "T_serial" "T_paral" "speedup" "resultado"
@@ -55,7 +59,7 @@ run_case "k<q (k=2, q=5)"             2 5
 run_case "k=1, q=4 (un libro)"        1 4
 run_case "k=1 libro enorme, q=3"      1 3
 run_case "q muy grande (q=12, k=8)"   8 12
-run_case "stopwords"                  8 4 --sin-stopwords
+run_case "stopwords (en+es)"           8 4 --sin-stopwords
 run_case "solo letras"                8 4 --solo-letras
 run_case "chunks diminutos (~1KB)"    8 5 --chunk-kb 1 --chunks-por-proc 4000
 run_case "chunks diminutos + q=1"     8 1 --chunk-kb 1 --chunks-por-proc 4000

@@ -90,8 +90,8 @@ inline void print_usage(const char* prog) {
         "  -o, --salida RUTA    CSV de salida (defecto: output/bag_of_words.csv)\n"
         "  --tmp DIR            carpeta de descargas temporales (defecto: tmp_libros)\n"
         "  --reusar-descargas   no volver a descargar archivos ya presentes en --tmp\n"
-        "  --sin-stopwords      elimina palabras vacías del inglés (the, of, and, ...)\n"
-        "  --solo-letras        palabras sólo con letras [a-z] (defecto: letras y dígitos)\n"
+        "  --sin-stopwords      elimina palabras vacías del inglés y del español (the, of, de, la, ...)\n"
+        "  --solo-letras        palabras sólo con letras, sin dígitos (defecto: letras y dígitos)\n"
         "  --chunk-kb N         tamaño MÍNIMO de chunk en KB (defecto: 64)\n"
         "  --chunks-por-proc N  chunks objetivo por proceso, granularidad del balanceo (defecto: 4)\n",
         prog);

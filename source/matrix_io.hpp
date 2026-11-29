@@ -74,7 +74,7 @@ inline Matrix build_matrix(const std::vector<Counts>& books) {
 
 /**
  * Escribe el CSV: línea 1 = vocabulario (encabezado); luego una fila por libro,
- * en el orden de entrada. Las palabras sólo contienen [a-z0-9], así que no
+ * en el orden de entrada. Las palabras sólo contienen letras/dígitos (UTF-8), así que no
  * requieren comillas ni escape. Búfer de escritura de 1 MB.
  */
 inline bool write_csv(const Matrix& m, const std::string& path, std::string& err) {

@@ -27,7 +27,7 @@ proyecto/
 ├── data/
 │   ├── urls.txt              # lista de ejemplo (6 libros de Gutenberg)
 │   └── libros/               # carpeta local por defecto para archivos .txt
-├── tests/                    # run_tests.sh, gen_corpus.awk, ref_check.py (make test)
+├── tests/                    # run_tests.sh, test_tokenizer.cpp, gen_corpus.awk, ref_check.py (make test)
 ├── Makefile                  # make | make test | make clean
 ├── run.sh                    # ./run.sh <procesos> <k|todos> [lista.txt] [opciones]
 └── README.md
@@ -41,7 +41,7 @@ proyecto/
 
 ```bash
 make          # build/bow_mpi, build/bow_serial, build/bow_prep   (flags: -O3 -std=c++17)
-make test     # verifica serial == paralelo en 11 escenarios y muestra tiempos/speed-up
+make test     # prueba exhaustiva de bordes (UTF-8) + serial == paralelo en 11 escenarios + tiempos/speed-up
 ```
 
 ## 3. Uso
@@ -74,8 +74,8 @@ argumento y agrega `--oversubscribe` (OpenMPI) si pides más procesos que núcle
 | `-o RUTA` | CSV de salida (defecto `output/bag_of_words.csv`) |
 | `--tmp DIR` | carpeta de descargas temporales (defecto `tmp_libros/`) |
 | `--reusar-descargas` | no vuelve a descargar archivos ya presentes en `--tmp` (y no los borra) |
-| `--sin-stopwords` | elimina palabras vacías del inglés (`the`, `of`, `and`, ...) |
-| `--solo-letras` | palabras sólo con letras `[a-z]` (por defecto letras **y dígitos**) |
+| `--sin-stopwords` | elimina palabras vacías del **inglés y del español** (`the`, `of`, `de`, `la`, ...) |
+| `--solo-letras` | palabras sólo con letras, sin dígitos (por defecto letras **y dígitos**) |
 | `--chunk-kb N` | tamaño **mínimo** de chunk en KB (defecto 64) |
 | `--chunks-por-proc N` | chunks objetivo por proceso (defecto 4); más = reparto más fino |
 
@@ -108,11 +108,21 @@ El reporte imprime qué fuente se usó.
 
 ## 4. Preprocesamiento de los libros
 
-**Tokenización** (`tokenizer.hpp`, idéntica en serial y paralelo): minúsculas → palabra = secuencia máxima de
-letras/dígitos ASCII → se descartan palabras de 1 carácter → cualquier otro byte (puntuación, comillas
-tipográficas, guiones largos, bytes UTF‑8) es separador. Equivale a `CountVectorizer` del notebook. `_` no
-forma parte de las palabras (en Gutenberg `_texto_` marca cursivas). Opcionalmente `--sin-stopwords` (lista de NLTK)
-y `--solo-letras`.
+**Tokenización** (`tokenizer.hpp`, idéntica en serial y paralelo). El texto se lee como **UTF-8**, así que
+funciona con libros en inglés, español, francés, portugués, alemán e italiano:
+
+1. Una **letra** es `a-z`, `A-Z`, un dígito `0-9`, o una letra latina acentuada (`á é í ó ú ü ñ ç à è â ê î ô û ë ï ö ä ß œ ...`,
+   mayúsculas incluidas). `×` y `÷` **no** son letras.
+2. Todo se pasa a **minúscula** (`Él` → `él`, `SEÑOR` → `señor`, `Œuvre` → `œuvre`).
+3. **Palabra** = secuencia máxima de letras. Se descartan las de **1 sola letra** (`a`, `y`, `ñ`).
+4. **Todo lo demás es separador**: espacios, puntuación, comillas `“ ”`, guiones largos `—`, `¿ ¡`, bytes inválidos.
+   Sólo hay que reconocer las letras; los símbolos cortan la palabra solos. Así
+   `"el hombre dijo- hola soy tu padre"` da `el`, `hombre`, `dijo`, `hola`, `soy`, `tu`, `padre`.
+
+`_` no forma parte de las palabras (en Gutenberg `_texto_` marca cursivas). Equivale a `CountVectorizer` del notebook,
+pero con las letras acentuadas incluidas. Ejemplo real (salida del programa): `jardín`, `jugó`, `niño`, `señor`, `qué`, `él`,
+`café`, `naïve`, `œuvre` quedan enteras. Opcionalmente `--sin-stopwords` (lista de NLTK en inglés + lista básica en
+español) y `--solo-letras`.
 
 **`bow_prep`** (descarga y limpieza previa, opcional):
 
@@ -175,9 +185,16 @@ Un chunk `[s, e)` es **dueño de las palabras cuyo primer byte está en `[s, e)`
   A cuenta "veloz" completa (empezó en A) · B salta "loz" (empezó antes de B)  →  1 vez, nunca 0 ni 2
 ```
 
-Como los chunks particionan el archivo, **cada palabra tiene exactamente un dueño**. Probado con chunks de ~1 KB
-(3 777 chunks): resultado idéntico al serial y a una implementación independiente en Python. La versión serial
-usa **la misma función** con el libro entero como un solo chunk.
+Como los chunks particionan el archivo, **cada palabra tiene exactamente un dueño**. La versión serial usa **la
+misma función** con el libro entero como un solo chunk.
+
+**Caso extra con acentos:** una `é` ocupa **2 bytes** en UTF-8 (`C3 A9`), y un corte de chunk puede caer *entre* ellos.
+Entonces la letra empieza en el chunk anterior, así que el chunk nuevo salta ese segundo byte y el resto de esa palabra
+(y el anterior la lee completa). UTF-8 permite esto sin ambigüedad: un byte de continuación nunca puede iniciar una letra.
+
+**Cómo se verificó:** `tests/test_tokenizer.cpp` parte textos llenos de acentos, bytes inválidos y símbolos en **todos los
+puntos de corte posibles** (y en chunks de tamaño 1 a 24) y exige que la suma de los trozos sea igual al conteo completo.
+Además se probó que la prueba **sí detecta** el error: al romper a propósito el caso del corte entre los 2 bytes, falla.
 
 ### 5.4 Comunicación
 
@@ -225,9 +242,10 @@ CPU; sí valida corrección, balance y paralelismo de E/S.
 núcleo el speed-up es ≈ 0.7–1.0× (no hay núcleos extra y el trabajo es menor que el costo de arrancar MPI). Con
 varios núcleos y corpus grandes el conteo sí escala (el chunking existe para eso).
 
-**c) Corrección:** CSV paralelo = CSV serial **byte a byte** en 11 escenarios (q=1, k>q, k=q, k<q, k=1, q=12,
-stopwords, solo letras, chunks de ~1 KB); además **exacto** contra una implementación independiente en Python;
-caso borde con archivo vacío, sólo separadores, palabra de 9 000 caracteres, UTF‑8 y `\r\n`.
+**c) Corrección:** prueba exhaustiva de bordes de chunk (todos los puntos de corte, UTF-8) y CSV paralelo = CSV serial
+**byte a byte** en 11 escenarios (q=1, k>q, k=q, k<q, k=1, q=12, stopwords en+es, solo letras, chunks de ~1 KB); además
+**exacto** contra una implementación independiente en Python con el mismo corpus (libros con acentos `é ñ ü œ`, bytes UTF‑8
+inválidos, `×`, `¿`, `—`, archivo vacío, sólo separadores, palabra de 9 000 caracteres y `\r\n`).
 Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los procesos con balance 1.00–1.16.
 
 ### Limitaciones (para no llevarse sorpresas)
@@ -240,6 +258,14 @@ Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los 
   varía entre corridas; repite si quedas cerca del umbral.
 * Las descargas se reparten por `i mod q` (no por tamaño): libros de tamaños muy distintos pueden desbalancear la descarga.
 * Varios nodos: hace falta sistema de archivos compartido para `--tmp` (y para los libros locales).
+* **Codificación:** se asume **UTF-8** (lo que sirve Gutenberg en `cache/epub/.../pg<ID>.txt`). Un archivo antiguo en
+  Latin‑1/Windows‑1252 perdería sus letras acentuadas (se tratan como separadores); conviértanlo antes con
+  `iconv -f latin1 -t utf-8 entrada.txt > salida.txt`.
+* **Alfabetos:** se reconocen las letras latinas del inglés, español, francés, portugués, alemán e italiano (`À–ÿ`, `Œ/œ`).
+  Otras (griego, cirílico, `ł`, `č`, `ő`, ...) se tratan como separadores. Los acentos "descompuestos" (letra + marca
+  combinante) tampoco; Gutenberg usa casi siempre letras precompuestas.
+* `--sin-stopwords` usa una lista conjunta inglés+español: en un texto en inglés también quitaría palabras que coinciden
+  con el español, como `sin` o `son`. Sin la opción no se elimina nada.
 
 ## 7. Decisiones respecto a la especificación del plan
 
@@ -248,7 +274,7 @@ Los **casos k < q** (k=1, q=4; k=2, q=5) reparten el conteo entre **todos** los 
 | Asignación `task_index mod q` | Reparto **LPT** determinista | Mejor balance con chunks de distinto tamaño; mismo costo (sin comunicación) |
 | Chunk mínimo 256 KB | **64 KB** (configurable) | Con 256 KB, libros de ~300 KB casi no se partían y quedaban procesos ociosos |
 | Corte con cola al final | Corte **parejo** por libro | Sin chunks diminutos |
-| Palabras `[a-z]+` | Letras **y dígitos**, ≥ 2 caracteres; `--solo-letras` da `[a-z]+` | Coincide con el notebook (`CountVectorizer`); el modo del plan está disponible |
+| Palabras `[a-z]+` | Letras **y dígitos** y **letras acentuadas UTF-8**, ≥ 2 letras; `--solo-letras` quita los dígitos | Libros en español y en inglés; coincide con el notebook (`CountVectorizer`) |
 | Enviar y desempaquetar todo | Rank 0 conserva sus conteos | Menos serialización |
 | CSV serial = CSV MPI | Se escribe `*_serial.csv` y se compara **byte a byte** | Verificación automática |
 | Preprocesar | `bow_prep` + `--sin-stopwords` | Descarga previa y limpieza de la licencia de Gutenberg |
