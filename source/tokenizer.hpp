@@ -59,7 +59,7 @@ using Table = std::array<unsigned char, 256>;
  * (o dígito, según letters_only); 0 si es separador. Los bytes >= 128 (letras
  * acentuadas de 2 bytes) NO se resuelven aquí sino en letter_at().
  */
-inline const Table& token_table(bool letters_only) {
+inline const Table& token_table(bool letters_only) {    // creacion el tabla 
     static const auto make = [](bool digits) {
         Table a{};
         if (digits)
@@ -82,13 +82,13 @@ inline const Table& token_table(bool letters_only) {
  *   - 0xC5 0x92 / 0x93 = Œ / œ  (Œ pasa a œ).
  */
 inline unsigned char latin_lower_second(unsigned char lead, unsigned char b2) {
-    if (lead == 0xC3) {
-        if (b2 < 0x80 || b2 > 0xBF) return 0;
+    if (lead == 0xC3) { //indica si viene una letra de dos partes
+        if (b2 < 0x80 || b2 > 0xBF) return 0; // la segunda parte debe estar en ese rango para ser valido
         if (b2 == 0x97 || b2 == 0xB7) return 0;             // × ÷
-        return b2 <= 0x9E ? static_cast<unsigned char>(b2 + 0x20) : b2;
+        return b2 <= 0x9E ? static_cast<unsigned char>(b2 + 0x20) : b2; // retorna a minusculas acentadas
     }
-    if (lead == 0xC5 && (b2 == 0x92 || b2 == 0x93)) return 0x93;
-    return 0;
+    if (lead == 0xC5 && (b2 == 0x92 || b2 == 0x93)) return 0x93; //caso extraño aleman
+    return 0;  //regresa el b2 transformado a minuscula, o 0 en caso de ser no aceptable 
 }
 
 /**
@@ -99,15 +99,15 @@ inline unsigned char latin_lower_second(unsigned char lead, unsigned char b2) {
 inline int letter_at(const unsigned char* p, std::size_t i, std::size_t n, const Table& tbl,
                      unsigned char out[2]) {
     const unsigned char c = p[i];
-    if (c < 0x80) {
+    if (c < 0x80) {    
         const unsigned char m = tbl[c];
         if (!m) return 0;
         out[0] = m;
-        return 1;
+        return 1;   //no son dos y si es una letra
     }
-    if (i + 1 < n) {
-        const unsigned char m2 = latin_lower_second(c, p[i + 1]);
-        if (m2) { out[0] = c; out[1] = m2; return 2; }
+    if (i + 1 < n) {   //reviso segunda posición 
+        const unsigned char m2 = latin_lower_second(c, p[i + 1]); // obtengo segunda posicion y si es diferente de 0, regresa 2 y los dos bits en out 
+        if (m2) { out[0] = c; out[1] = m2; return 2; } 
     }
     return 0;
 }
@@ -115,8 +115,8 @@ inline int letter_at(const unsigned char* p, std::size_t i, std::size_t n, const
 /// ¿Termina una letra exactamente justo antes de la posición i (es decir, cubre el byte i-1)?
 inline bool letter_ends_at(const unsigned char* p, std::size_t i, std::size_t n, const Table& tbl) {
     unsigned char tmp[2];
-    if (i >= 1 && p[i - 1] < 0x80 && tbl[p[i - 1]]) return true;
-    if (i >= 2 && letter_at(p, i - 2, n, tbl, tmp) == 2) return true;
+    if (i >= 1 && p[i - 1] < 0x80 && tbl[p[i - 1]]) return true; // en i-1 se acabó una letra de un solo bit
+    if (i >= 2 && letter_at(p, i - 2, n, tbl, tmp) == 2) return true; //en i-1 se acabo una letra de dos bits
     return false;
 }
 
@@ -165,37 +165,37 @@ inline const std::unordered_set<std::string>& stopwords() {
 inline void count_in_buffer(const char* data, std::size_t n, std::size_t s, std::size_t e,
                             const TokenOptions& o, Counts& counts) {
     const Table&         tbl = token_table(o.letters_only);
-    const unsigned char* p   = reinterpret_cast<const unsigned char*>(data);
-    std::size_t          i   = s;
-    unsigned char        u[2];
-    int                  L = 0;
+    const unsigned char* p   = reinterpret_cast<const unsigned char*>(data); //ajuste para trabajar con bits
+    std::size_t          i   = s; //inicializa i en inicio del chunk propio
+    unsigned char        u[2];  // para guardar la letra transofrmada a minuscula, 2 en casod e no ser ascciii
+    int                  L = 0; //tamaño de bits de la letra guardada
 
     // Borde inicial: ¿la palabra en curso empezó en un chunk anterior? Entonces no es nuestra.
     //  (a) el corte cae ENTRE los 2 bytes de una letra: la letra empieza en s-1 y su palabra es del chunk previo;
     //  (b) justo antes de s termina una letra y en s sigue otra letra: la palabra continúa.
-    if (s > 0) {
-        const bool straddle = (p[s - 1] >= 0xC0 && letter_at(p, s - 1, n, tbl, u) == 2);
-        if (straddle) i = s + 1;                                   // saltar el 2º byte de esa letra
-        if (straddle || letter_ends_at(p, s, n, tbl))
-            while (i < n && (L = letter_at(p, i, n, tbl, u)) > 0) i += static_cast<std::size_t>(L);
+    if (s > 0) { //caso donde no es el inicio, lo acomoda para no incluir esa palabra anterior
+        const bool straddle = (p[s - 1] >= 0xC0 && letter_at(p, s - 1, n, tbl, u) == 2); //se revisa si es una letra multibyte y si es válida
+        if (straddle) i = s + 1;                                    // saltar el 2º byte de esa letra
+        if (straddle || letter_ends_at(p, s, n, tbl)) //significa que una palabra empezó antes de s y puede continuar en s
+            while (i < n && (L = letter_at(p, i, n, tbl, u)) > 0) i += static_cast<std::size_t>(L); //mientras este dentro del buffer y siga habiendo una letra, avanzao L patra ir descartando esa palabra
     }
 
-    std::string tok;
+    std::string tok; //reserva cadena reutilizable dodne se iran formando las palabras en minusculas
     tok.reserve(64);
     while (i < e) {                                   // sólo palabras que EMPIEZAN antes de e
         L = letter_at(p, i, n, tbl, u);
-        if (L == 0) { ++i; continue; }                // separador: avanzar
+        if (L == 0) { ++i; continue; }                // separador: avanzar, detecta un separador
         tok.clear();
         std::size_t nletters = 0;
         do {                                          // leer la palabra completa (puede pasar de e)
             tok.push_back(static_cast<char>(u[0]));
             if (L == 2) tok.push_back(static_cast<char>(u[1]));
-            ++nletters;
+            ++nletters; //aumenat conteo de letras de esa palabra
             i += static_cast<std::size_t>(L);
-            L = (i < n) ? letter_at(p, i, n, tbl, u) : 0;
-        } while (L > 0);
-        if (nletters < 2) continue;                   // descartar palabras de 1 sola letra
-        if (o.remove_stopwords && stopwords().count(tok)) continue;
+            L = (i < n) ? letter_at(p, i, n, tbl, u) : 0; //si quedan ene l buffer, consulta la sigueinte si no 0
+        } while (L > 0); //lo hace mientras no se registren letras de L==0, pues ese es el caso de spearador, se acaba con la palabrano importa ques e salga de e
+        if (nletters < 2) continue;                   // descartar palabras de 1 sola letra, solo se quita esta linea para considerar de una sola letra
+        if (o.remove_stopwords && stopwords().count(tok)) continue; //ignora si la palara esta en las stopwords,
         ++counts[tok];                                // inserta con 0 si no existe, luego incrementa
     }
 }
@@ -224,29 +224,29 @@ inline bool count_file_range(const std::string& path, std::uint64_t file_size, s
                              std::string& buf, std::string& err) {
     if (end > file_size) end = file_size;
     if (start >= end) return true;                    // rango vacío (archivo vacío): nada que contar
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY);  //se abre en modo lectura y se guarda caracteristicas de apertura
     if (fd < 0) { err = "no se pudo abrir " + path; return false; }
 
     const Table&        tbl = token_table(o.letters_only);
     const std::uint64_t lo  = start >= 2 ? start - 2 : 0;
     std::uint64_t       hi  = end;
-    buf.resize(static_cast<std::size_t>(hi - lo));
-    bool ok = pread_full(fd, &buf[0], hi - lo, lo);
+    buf.resize(static_cast<std::size_t>(hi - lo)); //reajusta buffer a la extnesion del chunk
+    bool ok = pread_full(fd, &buf[0], hi - lo, lo); //seguridad
     // Extensión: mientras el buffer termine en una letra, o en el primer byte de una posible letra
     // de 2 bytes, seguir leyendo hasta un separador (o fin de archivo).
-    while (ok && hi < file_size) {
+    while (ok && hi < file_size) { //mientars se haya leido bien y no se acabe el archivo
         const unsigned char* p = reinterpret_cast<const unsigned char*>(buf.data());
         const std::size_t    m = buf.size();
         if (!(letter_ends_at(p, m, m, tbl) || p[m - 1] >= 0xC0)) break;
-        std::uint64_t add = std::min<std::uint64_t>(4096, file_size - hi);
+        std::uint64_t add = std::min<std::uint64_t>(4096, file_size - hi); //agrega bits para seguri contando
         buf.resize(m + static_cast<std::size_t>(add));
-        ok = pread_full(fd, &buf[m], add, hi);
-        hi += add;
+        ok = pread_full(fd, &buf[m], add, hi); //traigo esos bits de disco
+        hi += add;  //aumento contadores
     }
     ::close(fd);
     if (!ok) { err = "error de lectura en " + path + " (¿el archivo cambió durante la ejecución?)"; return false; }
 
-    count_in_buffer(buf.data(), buf.size(), static_cast<std::size_t>(start - lo),
+    count_in_buffer(buf.data(), buf.size(), static_cast<std::size_t>(start - lo),  //a partir del que obtuve, cuento palabras 
                     static_cast<std::size_t>(end - lo), o, counts);
     return true;
 }
