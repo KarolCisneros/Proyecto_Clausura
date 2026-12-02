@@ -1,22 +1,38 @@
 #!/usr/bin/env bash
-# Uso: ./run.sh <procesos> <num_libros|todos> [lista.txt] [opciones...]
-#   ./run.sh 4 6 data/urls.txt                 # 6 libros desde URLs, 4 procesos
-#   ./run.sh 4 todos --carpeta data/libros     # todos los .txt de una carpeta local
-#   ./run.sh 4 todos                           # data/urls.txt si existe; si no, data/libros/
-# Compila si hace falta y lanza bow_mpi (que incluye la versión serial y el speed-up).
+# Uso: ./run.sh <procesos> <fuente> <incluir_numeros> <incluir_stopwords>
+#   procesos           entero >= 1
+#   fuente             urls | local
+#   incluir_numeros    si | no
+#   incluir_stopwords  si | no
+# Corre la versión paralela y la serial POR SEPARADO, deja los CSV en output/ e imprime los tiempos y el speed-up.
 set -euo pipefail
-if [ "$#" -lt 2 ]; then
-  sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2
-  exit 2
-fi
-NP="$1"; shift
-case "$NP" in ''|*[!0-9]*|0) echo "Error: <procesos> debe ser un entero positivo" >&2; exit 2;; esac
-DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ ! -x "$DIR/build/bow_mpi" ]; then make -C "$DIR" >&2; fi
-EXTRA=()
-# OpenMPI se niega a lanzar más procesos que núcleos, salvo con --oversubscribe.
+uso() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+[ "$#" -eq 4 ] || uso
+NP="$1"; FUENTE="$2"; NUM="$3"; STOP="$4"
+case "$NP"     in ''|*[!0-9]*|0) uso;; esac
+case "$FUENTE" in urls|local) ;; *) uso;; esac
+case "$NUM"    in si|no) ;; *) uso;; esac
+case "$STOP"   in si|no) ;; *) uso;; esac
+
+cd "$(dirname "$0")"                                   # las rutas data/ y output/ son relativas al proyecto
+if [ ! -x build/bow_mpi ] || [ ! -x build/bow_serial ]; then make -s >&2; fi
+
+EXTRA=()                                               # OpenMPI no deja pedir más procesos que núcleos sin esto
 if mpirun --version 2>&1 | grep -qi "open mpi"; then
   EXTRA+=(--oversubscribe)
   [ "$(id -u)" -eq 0 ] && EXTRA+=(--allow-run-as-root)
 fi
-exec mpirun ${EXTRA[@]+"${EXTRA[@]}"} -np "$NP" "$DIR/build/bow_mpi" "$@"
+
+# Primero el paralelo y luego el serial: si hay algún efecto de caché (archivos ya leídos, DNS), favorece al
+# serial, así que el speed-up que se imprime es conservador.
+PAR=$(mpirun ${EXTRA[@]+"${EXTRA[@]}"} -np "$NP" build/bow_mpi "$FUENTE" "$NUM" "$STOP")
+SER=$(build/bow_serial "$FUENTE" "$NUM" "$STOP")
+
+T_PAR=$(sed -n 's/^Tiempo paralelo *: *\([0-9.]*\) s.*/\1/p' <<< "$PAR")
+T_SER=$(sed -n 's/^Tiempo serial *: *\([0-9.]*\) s.*/\1/p' <<< "$SER")
+
+echo "$SER"
+echo "$PAR"
+awk -v s="$T_SER" -v p="$T_PAR" 'BEGIN { printf "Speed-up        : %.2fx\n", (p > 0 ? s / p : 0) }'
+cmp -s output/bag_of_words.csv output/bag_of_words_serial.csv || echo "ATENCION: el CSV serial y el paralelo NO coinciden" >&2
